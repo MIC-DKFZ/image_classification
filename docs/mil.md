@@ -151,6 +151,49 @@ glovita_train \
 - `full_finetuning` is the right PEFT config for this path unless you are
   reconstructing a checkpoint with a different PEFT method
 
+## 3D Bags from Volumes
+
+`glovita_extract_bags` ([extract_bags.py](../src/glovita/cli/extract_bags.py))
+turns a `generic_3d_dataset` into MIL bags with a frozen nnFoundation encoder:
+
+- each volume is tiled with sliding-window patches of the encoder input shape
+  (`--overlap`, default 0.5; volumes smaller than a patch are padded)
+- patches with less than `--min_foreground_fraction` body voxels (above
+  `--foreground_hu`, converted with `zscore_mean` / `zscore_std` from
+  `cases.csv`) are skipped
+- one pooled encoder feature per patch, one bag per case
+
+Output:
+
+```text
+output_dir/
+├── cases/<case>.npz            per-case features, coords, fg_frac (resumable)
+├── bags_all.h5                 all cases
+├── test.h5                     test split (if splits.json has one)
+└── fold_<k>/{train,val}.h5     per-fold splits from splits.json
+```
+
+The HDF5 files use the variable-size bag layout plus `case_ids`, `coords`
+(patch start in voxels, `(z, y, x)`) and `fg_frac`.
+
+Extraction can be sharded over several GPUs or jobs; merge once all shards are done:
+
+```bash
+glovita_extract_bags \
+  --data_root_dir /path/to/PANORAMA_1mm \
+  --output_dir /path/to/features/nnFoundationViT_192_ov50 \
+  --encoder.checkpoint_path /path/to/nnFoundationViT/checkpoint_final.pth \
+  --stage extract --num_shards 4 --shard_id 0 --batch_size 4
+
+glovita_extract_bags --stage merge \
+  --data_root_dir /path/to/PANORAMA_1mm \
+  --output_dir /path/to/features/nnFoundationViT_192_ov50 \
+  --encoder.checkpoint_path /path/to/nnFoundationViT/checkpoint_final.pth
+```
+
+Train one fold with `--data.train_features_file fold_<k>/train.h5`,
+`--data.val_features_file fold_<k>/val.h5` and `--data.test_features_file test.h5`.
+
 ## Current Limitations
 
 - active MIL support is feature-based, not raw-bag image/video MIL
