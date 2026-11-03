@@ -409,6 +409,8 @@ Notes:
 
 - `group` is shared across folds of the same CV run
 - the `checkpoints/` directory contains only checkpoints
+- `--training.no_keep_epoch_checkpoints` skips the per-epoch `epoch_XXXX.pt`
+  files and keeps only `last.pt` and `best.pt`
 - config snapshots stay one level above `checkpoints/`
 
 This layout is used by:

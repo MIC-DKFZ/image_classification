@@ -17,6 +17,7 @@ class TrainingConfig(BaseModel):
     # torch.compile the model before training
     compile: bool = Field(default=False, description="Compile the model with torch.compile before training.")
     enable_checkpointing: bool = Field(default=True, description="Write last.pt and best.pt checkpoints during training.")
+    keep_epoch_checkpoints: bool = Field(default=True, description="Also keep an epoch_XXXX.pt checkpoint for every epoch. Disable to keep only last.pt and best.pt.")
     # Logged validation metric key used to decide whether to update `best.pt`.
     # Examples: "Accuracy", "F1", "Balanced_Accuracy", "MSE", "MAE".
     # If unset, the first logged validation metric is used.

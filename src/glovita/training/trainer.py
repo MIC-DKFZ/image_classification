@@ -647,7 +647,8 @@ class Trainer:
         adaptation_plan = getattr(getattr(unwrapped_model, "encoder", None), "adaptation_plan", None)
         if adaptation_plan is not None:
             state["nnssl_adaptation_plan"] = adaptation_plan
-        torch.save(state, ckpt_dir / f"epoch_{epoch:04d}.pt")
+        if self.cfg.keep_epoch_checkpoints:
+            torch.save(state, ckpt_dir / f"epoch_{epoch:04d}.pt")
         # Always keep a 'last.pt' pointer
         torch.save(state, ckpt_dir / "last.pt")
         if is_best:
