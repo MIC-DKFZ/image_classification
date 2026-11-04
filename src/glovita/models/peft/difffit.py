@@ -1,5 +1,6 @@
 import torch
 import torch.nn as nn
+from glovita.models.peft.arch import backbone_arch_name
 
 
 MODEL_TO_ARCH_MAPPING = {
@@ -8,6 +9,7 @@ MODEL_TO_ARCH_MAPPING = {
     "DINOv3ViTModel": "DINOv3ViTModel",
     "ViTModel": "ViTModel",
     "ViTMAEModel": "ViTModel",
+    "Primus": "Primus",
 }
 
 BLOCK_MARKERS = {
@@ -15,6 +17,7 @@ BLOCK_MARKERS = {
     "DinoVisionTransformer": ["norm1", "attn", "norm2", "mlp"],
     "DINOv3ViTModel":        ["norm1", "attention", "norm2", "mlp"],
     "ViTModel":              ["layernorm_before", "attention", "layernorm_after", "intermediate"],
+    "Primus":                ["norm1", "attn", "norm2", "mlp"],
 }
 
 # (dot-path within block, attr name to store DiffFitScaleLayer on the block)
@@ -54,6 +57,17 @@ DIFFFIT_TARGETS = {
         ("layernorm_after",           "dff_norm2"),
         ("intermediate.dense",        "dff_fc1"),
         ("output.dense",              "dff_fc2"),
+    ],
+    "Primus": [
+        ("norm1",       "dff_norm1"),
+        ("attn.q_proj", "dff_q"),
+        ("attn.k_proj", "dff_k"),
+        ("attn.v_proj", "dff_v"),
+        ("attn.proj",   "dff_proj"),
+        ("norm2",       "dff_norm2"),
+        ("mlp.fc1_g",   "dff_fc1_g"),
+        ("mlp.fc1_x",   "dff_fc1_x"),
+        ("mlp.fc2",     "dff_fc2"),
     ],
 }
 
@@ -106,7 +120,7 @@ def _infer_output_dim(module: nn.Module) -> int:
 
 
 def attach_difffit_with_hooks(model: nn.Module):
-    target_arch = MODEL_TO_ARCH_MAPPING[model.__class__.__name__]
+    target_arch = MODEL_TO_ARCH_MAPPING[backbone_arch_name(model)]
     block_markers = BLOCK_MARKERS[target_arch]
     difffit_targets = DIFFFIT_TARGETS[target_arch]
 

@@ -1,6 +1,7 @@
 import math
 import torch
 import torch.nn as nn
+from glovita.models.peft.arch import backbone_arch_name
 
 
 MODEL_TO_ARCH_MAPPING = {
@@ -9,6 +10,7 @@ MODEL_TO_ARCH_MAPPING = {
     "DINOv3ViTModel": "DINOv3ViTModel",
     "ViTModel": "ViTModel",
     "ViTMAEModel": "ViTModel",
+    "Primus": "Primus",
 }
 
 BLOCK_MARKERS = {
@@ -16,6 +18,7 @@ BLOCK_MARKERS = {
     "DinoVisionTransformer": ["norm1", "attn", "norm2", "mlp"],
     "DINOv3ViTModel":        ["norm1", "attention", "norm2", "mlp"],
     "ViTModel":              ["layernorm_before", "attention", "layernorm_after", "intermediate"],
+    "Primus":                ["norm1", "attn", "norm2", "mlp"],
 }
 
 # (logical_type, dot_path_within_block)
@@ -48,6 +51,15 @@ FACT_TARGETS = {
         ("proj", "attention.output.dense"),
         ("fc1",  "intermediate.dense"),
         ("fc2",  "output.dense"),
+    ],
+    "Primus": [
+        ("q",     "attn.q_proj"),
+        ("k",     "attn.k_proj"),
+        ("v",     "attn.v_proj"),
+        ("proj",  "attn.proj"),
+        ("fc1_g", "mlp.fc1_g"),
+        ("fc1_x", "mlp.fc1_x"),
+        ("fc2",   "mlp.fc2"),
     ],
 }
 
@@ -111,7 +123,7 @@ class FacT:
 
 
 def _attach_fact(model: nn.Module, r: int) -> FacTContainer:
-    target_arch = MODEL_TO_ARCH_MAPPING[model.__class__.__name__]
+    target_arch = MODEL_TO_ARCH_MAPPING[backbone_arch_name(model)]
     block_markers = BLOCK_MARKERS[target_arch]
     fact_targets = FACT_TARGETS[target_arch]
 

@@ -1,4 +1,5 @@
 from peft import get_peft_model, VeraConfig
+from glovita.models.peft.arch import PRIMUS_MODULE_MAPPING, backbone_arch_name, resolve_target_modules
 
 
 MODEL_TO_ARCH_MAPPING = {
@@ -7,6 +8,7 @@ MODEL_TO_ARCH_MAPPING = {
     "DINOv3ViTModel": "DINOv3ViTModel",
     "ViTModel": "ViTModel",
     "ViTMAEModel": "ViTModel",
+    "Primus": "Primus",
 }
 
 MODULE_MAPPING = {
@@ -50,14 +52,15 @@ MODULE_MAPPING = {
         "mlp.fc1_x": "intermediate.dense",  # MLP is not gated
         "mlp.fc2":   "output.dense",
     },
+    "Primus": PRIMUS_MODULE_MAPPING,
 }
 
 
 class Vera:
     def __init__(self, vera_rank, vera_dropout, vera_target_modules, vera_projection_prng_key, *args, **kwargs):
-        target_arch = MODEL_TO_ARCH_MAPPING[self.model.__class__.__name__]
+        target_arch = MODEL_TO_ARCH_MAPPING[backbone_arch_name(self.model)]
         module_mapping = MODULE_MAPPING[target_arch]
-        vera_target_modules = [module_mapping[module] for module in vera_target_modules]
+        vera_target_modules = resolve_target_modules(module_mapping, vera_target_modules)
 
         vera_config = VeraConfig(
             r=vera_rank,

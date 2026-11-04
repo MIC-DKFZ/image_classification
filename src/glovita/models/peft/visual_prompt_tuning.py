@@ -5,6 +5,8 @@ from typing import Iterable, Optional, Sequence, Tuple, List
 import torch
 from torch import nn
 
+from glovita.models.peft.arch import backbone_arch_name
+
 
 MODEL_TO_MODULE_MAPPING = {
     "VisionTransformer": ["model.blocks", "norm1.normalized_shape"],  # mae_timm
@@ -12,6 +14,7 @@ MODEL_TO_MODULE_MAPPING = {
     "DINOv3ViTModel": ["model.layer", "norm1.normalized_shape"],  # dinov3
     "ViTModel": ["model.encoder.layer", "layernorm_before.normalized_shape"],  # supervised
     "ViTMAEModel": ["model.encoder.layer", "layernorm_before.normalized_shape"],  # mae
+    "Primus": ["model.eva.blocks", "norm1.normalized_shape"],  # nnFoundation ViT (no CLS token)
 }
 
 
@@ -47,11 +50,16 @@ class VisualPromptTuning:
         deep_layers: Optional[Sequence[int]] = None,
         *args, **kwargs,
     ) -> None:
+        # Applied as `VisualPromptTuning.__init__(model, ...)`: `self` is the wrapped model,
+        # which lacks this class's methods, so helpers are called through the class.
         self.num_tokens = int(num_tokens)
         self.deep = bool(deep)
         self.dropout = nn.Dropout(dropout)
 
-        target_modules = MODEL_TO_MODULE_MAPPING[self.model.__class__.__name__]
+        arch = backbone_arch_name(self.model)
+        target_modules = MODEL_TO_MODULE_MAPPING[arch]
+        # Prompts go after the CLS token; PRIMUS has none, so they go first.
+        self.prompt_pos = 0 if arch == "Primus" else 1
 
         self.blocks = get_module(self, target_modules[0])
         if not isinstance(self.blocks, (nn.Sequential, nn.ModuleList)) or len(self.blocks) == 0:
@@ -92,9 +100,11 @@ class VisualPromptTuning:
 
         # Hook handles
         self._hook_handles: List[torch.utils.hooks.RemovableHandle] = []
-        self._install_hooks()
+        VisualPromptTuning._install_hooks(self)
+        if arch == "Primus":
+            VisualPromptTuning._setup_primus_prompts(self)
 
-        self.freeze_backbone()
+        VisualPromptTuning.freeze_backbone(self)
 
     # ---------- Public control ----------
 
@@ -103,7 +113,7 @@ class VisualPromptTuning:
         for p in self.model.parameters():
             p.requires_grad = False
         # Ensure prompt params are trainable
-        for p in self.prompt_parameters():
+        for p in VisualPromptTuning.prompt_parameters(self):
             p.requires_grad = True
         if eval_mode:
             self.model.eval()
@@ -125,10 +135,22 @@ class VisualPromptTuning:
             h.remove()
         self._hook_handles.clear()
 
+    def _setup_primus_prompts(self) -> None:
+        """PRIMUS: keep the prompts out of RoPE and drop them before token pooling."""
+        # EvaAttention applies RoPE only after its first `num_prefix_tokens` tokens
+        for block in self.blocks:
+            block.attn.num_prefix_tokens += self.num_tokens
+
+        def strip_prompts(_module: nn.Module, _inputs, output):
+            x, keep_indices = output
+            return x[:, self.num_tokens :, :], keep_indices
+
+        self.model.eva.register_forward_hook(strip_prompts)
+
     # ---------- Internal: hooks ----------
 
     def _install_hooks(self) -> None:
-        self.remove_hooks()
+        VisualPromptTuning.remove_hooks(self)
         if self.deep:
             # Per-layer hooks
             idx_map = {layer_idx: i for i, layer_idx in enumerate(self.deep_layers)}
@@ -136,18 +158,18 @@ class VisualPromptTuning:
             for layer_idx, block in enumerate(self.blocks):
                 if layer_idx in idx_map:
                     if first_layer:
-                        h = block.register_forward_pre_hook(self._make_shallow_hook(), with_kwargs=False)
+                        h = block.register_forward_pre_hook(VisualPromptTuning._make_shallow_hook(self), with_kwargs=False)
                         first_layer = False
                     else:
                         dp_index = idx_map[layer_idx]
                         h = block.register_forward_pre_hook(
-                            self._make_deep_hook(dp_index), with_kwargs=False
+                            VisualPromptTuning._make_deep_hook(self, dp_index), with_kwargs=False
                         )
                     self._hook_handles.append(h)
         else:
             # Shallow: only before the first block
             first_block = self.blocks[0]
-            h = first_block.register_forward_pre_hook(self._make_shallow_hook(), with_kwargs=False)
+            h = first_block.register_forward_pre_hook(VisualPromptTuning._make_shallow_hook(self), with_kwargs=False)
             self._hook_handles.append(h)
 
     def _make_shallow_hook(self):
@@ -164,8 +186,9 @@ class VisualPromptTuning:
             B = x.shape[0]
             pe = self.prompt_proj(self.prompt_embeddings).expand(B, -1, -1)
             pe = self.dropout(pe)
-            # Insert after CLS (index 0): [CLS] + [PROMPTS] + [PATCHES]
-            x_new = torch.cat((x[:, :1, :], pe, x[:, 1:, :]), dim=1)
+            # Insert after CLS (index 0): [CLS] + [PROMPTS] + [PATCHES]; PRIMUS: [PROMPTS] + [PATCHES]
+            p = self.prompt_pos
+            x_new = torch.cat((x[:, :p, :], pe, x[:, p:, :]), dim=1)
             if is_list:
                 x_new = [x_new]
             inputs = (x_new, *inputs[1:])
@@ -187,11 +210,12 @@ class VisualPromptTuning:
             # # Remove previously injected prompts if sequence already contains them
             # if x.shape[1] >= 1 + self.num_tokens + 1:
             #     # assume prompts occupy positions 1..P
-            x = torch.cat((x[:, :1, :], x[:, 1 + self.num_tokens :, :]), dim=1)
+            p = self.prompt_pos
+            x = torch.cat((x[:, :p, :], x[:, p + self.num_tokens :, :]), dim=1)
 
             pe = self.prompt_proj(self.deep_prompt_embeddings[dp_index]).expand(B, -1, -1)
             pe = self.dropout(pe)
-            x_new = torch.cat((x[:, :1, :], pe, x[:, 1:, :]), dim=1)
+            x_new = torch.cat((x[:, :p, :], pe, x[:, p:, :]), dim=1)
             if is_list:
                 x_new = [x_new]
             inputs = (x_new, *inputs[1:])

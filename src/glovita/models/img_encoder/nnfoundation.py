@@ -272,7 +272,9 @@ class nnFoundationEncoder(nn.Module):
     def forward_features(self, x: torch.Tensor) -> torch.Tensor:
         from dynamic_network_architectures.architectures.primus import Primus
 
-        if isinstance(self.model, Primus):
-            return primus_forward_features(self.model, x)
-        features = self.model.encoder(x)
+        # PEFT (e.g. LoRA) wraps the network; its adapters live inside the base model.
+        model = self.model.get_base_model() if hasattr(self.model, "get_base_model") else self.model
+        if isinstance(model, Primus):
+            return primus_forward_features(model, x)
+        features = model.encoder(x)
         return features.mean(dim=tuple(range(2, features.ndim)))

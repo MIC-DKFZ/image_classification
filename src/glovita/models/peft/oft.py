@@ -1,4 +1,5 @@
 from peft import get_peft_model, OFTConfig
+from glovita.models.peft.arch import PRIMUS_MODULE_MAPPING, backbone_arch_name, resolve_target_modules
 
 
 MODEL_TO_ARCH_MAPPING = {
@@ -8,6 +9,7 @@ MODEL_TO_ARCH_MAPPING = {
     "ViTModel": "ViTModel",
     "ViTMAEModel": "ViTModel",
     "Eva": "Eva",
+    "Primus": "Primus",
 }
 
 MODULE_MAPPING = {
@@ -61,6 +63,7 @@ MODULE_MAPPING = {
         "mlp.fc1_x":  "mlp.fc1_x",
         "mlp.fc2":    "mlp.fc2",
     },
+    "Primus": PRIMUS_MODULE_MAPPING,
 }
 
 
@@ -90,14 +93,13 @@ class OFT:
         oft_use_cayley_neumann,
         *args, **kwargs,
     ):
-        target_arch = MODEL_TO_ARCH_MAPPING[self.model.__class__.__name__]
+        target_arch = MODEL_TO_ARCH_MAPPING[backbone_arch_name(self.model)]
         module_mapping = MODULE_MAPPING[target_arch]
-        oft_target_modules = list(dict.fromkeys(
-            module_mapping[m] for m in oft_target_modules
-        ))
+        oft_target_modules = resolve_target_modules(module_mapping, oft_target_modules)
 
         oft_config = OFTConfig(
             r=oft_r,
+            oft_block_size=0,  # peft accepts only one of r / oft_block_size; block size follows from r
             module_dropout=oft_dropout,
             target_modules=oft_target_modules,
             coft=oft_coft,

@@ -2,6 +2,7 @@ import torch
 import torch.nn as nn
 from types import SimpleNamespace
 from functools import partial
+from glovita.models.peft.arch import backbone_arch_name
 
 
 MODEL_TO_ARCH_MAPPING = {
@@ -10,6 +11,7 @@ MODEL_TO_ARCH_MAPPING = {
     "DINOv3ViTModel": "DINOv3ViTModel",
     "ViTModel": "ViTModel",
     "ViTMAEModel": "ViTModel",
+    "Primus": "Primus",
 }
 
 MODULE_MAPPING = {
@@ -17,6 +19,7 @@ MODULE_MAPPING = {
     "DinoVisionTransformer": {"block_modules": ["norm1", "attn", "norm2", "mlp"], "sequential": "mlp.drop", "parallel": "norm2"},
     "DINOv3ViTModel": {"block_modules": ["norm1", "attention", "norm2", "mlp"], "sequential": "drop_path", "parallel": "norm2"},
     "ViTModel": {"block_modules": ["layernorm_before", "attention", "layernorm_after", "intermediate"], "sequential": "output.dropout", "parallel": "layernorm_after"},
+    "Primus": {"block_modules": ["norm1", "attn", "norm2", "mlp"], "sequential": "drop_path2", "parallel": "norm2"},
 }
 
 
@@ -115,7 +118,7 @@ def attach_adapters_with_hooks(
     assert mode in ("sequential", "parallel")
     hooked = []
 
-    target_arch = MODEL_TO_ARCH_MAPPING[model.__class__.__name__]
+    target_arch = MODEL_TO_ARCH_MAPPING[backbone_arch_name(model)]
 
     for blk in model.modules():
         # Heuristic for timm ViT blocks
@@ -134,17 +137,21 @@ def attach_adapters_with_hooks(
             adapter_layernorm_option=adapter_layernorm_option,
         )
 
+        # None: the hooked module runs once per block forward, adapt every call.
+        # DINOv3 runs it twice (attention and MLP branch): toggle and adapt only the second call.
         run_adapter = None
         if target_arch == "DINOv3ViTModel":
             run_adapter = False
-            
+
         blk._adapter_ctx = SimpleNamespace(adapt_x=None, run_adapter=run_adapter, mode=mode)
         handles = []
 
         if mode == "sequential":
             # out <- adapter(out)  (post-hook on the block)
             def mlp_post_hook(parent, mod, inputs, output):
-                if parent._adapter_ctx.run_adapter is None or parent._adapter_ctx.run_adapter == True:
+                if parent._adapter_ctx.run_adapter is None:
+                    return parent.adapter(output)
+                if parent._adapter_ctx.run_adapter:
                     output = parent.adapter(output)
                     parent._adapter_ctx.run_adapter = False
                 else:

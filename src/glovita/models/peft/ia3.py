@@ -1,4 +1,5 @@
 from peft import get_peft_model, IA3Config
+from glovita.models.peft.arch import backbone_arch_name
 
 
 MODEL_TO_ARCH_MAPPING = {
@@ -8,6 +9,7 @@ MODEL_TO_ARCH_MAPPING = {
     "ViTModel": "ViTModel",
     "ViTMAEModel": "ViTModel",
     "Eva": "Eva",
+    "Primus": "Primus",
 }
 
 # attn_modules: K and V projections (or fused QKV for timm)
@@ -33,6 +35,10 @@ IA3_TARGETS = {
         "attn_modules": ["attn.k_proj", "attn.v_proj"],  # Eva has separate q/k/v
         "ff_modules":   ["mlp.fc1"],
     },
+    "Primus": {
+        "attn_modules": ["attn.k_proj", "attn.v_proj"],
+        "ff_modules":   ["mlp.fc2"],  # SwiGLU: scale the hidden activation (fc2 input), as in the paper
+    },
 }
 
 
@@ -49,7 +55,7 @@ class IA3:
     """
 
     def __init__(self, *args, **kwargs):
-        target_arch = MODEL_TO_ARCH_MAPPING[self.model.__class__.__name__]
+        target_arch = MODEL_TO_ARCH_MAPPING[backbone_arch_name(self.model)]
         targets = IA3_TARGETS[target_arch]
 
         target_modules = list(dict.fromkeys(targets["attn_modules"] + targets["ff_modules"]))

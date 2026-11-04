@@ -41,6 +41,11 @@ from glovita.configs.peft import (
 )
 
 
+# Methods that only freeze/unfreeze existing parameters and so work on any backbone,
+# including the convolutional nnFoundation encoder. All others target transformer blocks.
+_ANY_BACKBONE_METHODS = {"linear_probing", "full_finetuning", "bitfit", "ln_tuning", "gps"}
+
+
 def apply_peft(model: nn.Module, config: PeftConfig) -> nn.Module:
     """Apply the PEFT method described by *config* to *model* in-place.
 
@@ -49,6 +54,13 @@ def apply_peft(model: nn.Module, config: PeftConfig) -> nn.Module:
     wrappers replace ``model.model``.
     """
     method = config.method
+
+    backbone = getattr(model, "model", model)
+    if type(backbone).__name__ == "ResidualEncoderUNet" and method not in _ANY_BACKBONE_METHODS:
+        raise ValueError(
+            f"PEFT method {method!r} needs a transformer backbone; the nnFoundation CNN supports "
+            f"{', '.join(sorted(_ANY_BACKBONE_METHODS))}."
+        )
 
     if isinstance(config, LinearProbingConfig):
         _freeze_all_except_head(model)
@@ -257,9 +269,12 @@ def _apply_partial_finetuning(model: nn.Module, config: PartialFinetuningConfig)
     """Freeze the first ``num_frozen_layers`` transformer blocks; unfreeze the rest."""
     backbone = getattr(model, "model", model)
 
-    if not hasattr(backbone, "blocks"):
+    blocks = getattr(backbone, "blocks", None)
+    if blocks is None and hasattr(backbone, "eva"):  # PRIMUS (nnFoundation ViT)
+        blocks = backbone.eva.blocks
+    if blocks is None:
         raise AttributeError(
-            "PartialFinetuning requires a backbone with a '.blocks' attribute (timm ViT)."
+            "PartialFinetuning requires a backbone with a '.blocks' attribute (timm ViT) or PRIMUS '.eva.blocks'."
         )
 
     # Start fully frozen
@@ -267,7 +282,7 @@ def _apply_partial_finetuning(model: nn.Module, config: PartialFinetuningConfig)
         param.requires_grad = False
 
     # Unfreeze blocks from num_frozen_layers onwards
-    for i, block in enumerate(backbone.blocks):
+    for i, block in enumerate(blocks):
         if i >= config.num_frozen_layers:
             for param in block.parameters():
                 param.requires_grad = True

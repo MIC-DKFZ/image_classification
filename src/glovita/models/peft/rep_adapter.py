@@ -1,6 +1,7 @@
 import math
 import torch
 import torch.nn as nn
+from glovita.models.peft.arch import backbone_arch_name
 
 
 MODEL_TO_ARCH_MAPPING = {
@@ -9,6 +10,7 @@ MODEL_TO_ARCH_MAPPING = {
     "DINOv3ViTModel": "DINOv3ViTModel",
     "ViTModel": "ViTModel",
     "ViTMAEModel": "ViTModel",
+    "Primus": "Primus",
 }
 
 BLOCK_MARKERS = {
@@ -16,6 +18,7 @@ BLOCK_MARKERS = {
     "DinoVisionTransformer": ["norm1", "attn", "norm2", "mlp"],
     "DINOv3ViTModel":        ["norm1", "attention", "norm2", "mlp"],
     "ViTModel":              ["layernorm_before", "attention", "layernorm_after", "intermediate"],
+    "Primus":                ["norm1", "attn", "norm2", "mlp"],
 }
 
 # (dot-path within block, attr name to store RepAdapterModule on the block)
@@ -47,6 +50,15 @@ REPA_TARGETS = {
         ("attention.output.dense",    "repa_proj"),
         ("intermediate.dense",        "repa_fc1"),
         ("output.dense",              "repa_fc2"),
+    ],
+    "Primus": [
+        ("attn.q_proj", "repa_q"),
+        ("attn.k_proj", "repa_k"),
+        ("attn.v_proj", "repa_v"),
+        ("attn.proj",   "repa_proj"),
+        ("mlp.fc1_g",   "repa_fc1_g"),
+        ("mlp.fc1_x",   "repa_fc1_x"),
+        ("mlp.fc2",     "repa_fc2"),
     ],
 }
 
@@ -136,7 +148,7 @@ def attach_repadapters_with_hooks(
     groups: int,
     scale_init: float,
 ):
-    target_arch = MODEL_TO_ARCH_MAPPING[model.__class__.__name__]
+    target_arch = MODEL_TO_ARCH_MAPPING[backbone_arch_name(model)]
     block_markers = BLOCK_MARKERS[target_arch]
     repa_targets = REPA_TARGETS[target_arch]
 

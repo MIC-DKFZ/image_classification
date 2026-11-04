@@ -1,5 +1,6 @@
 import torch
 import torch.nn as nn
+from glovita.models.peft.arch import backbone_arch_name
 
 
 MODEL_TO_ARCH_MAPPING = {
@@ -8,6 +9,7 @@ MODEL_TO_ARCH_MAPPING = {
     "DINOv3ViTModel": "DINOv3ViTModel",
     "ViTModel": "ViTModel",
     "ViTMAEModel": "ViTModel",
+    "Primus": "Primus",
 }
 
 # Top-level attributes that uniquely identify a transformer block
@@ -16,6 +18,7 @@ BLOCK_MARKERS = {
     "DinoVisionTransformer":  ["norm1", "attn", "norm2", "mlp"],
     "DINOv3ViTModel":         ["norm1", "attention", "norm2", "mlp"],
     "ViTModel":               ["layernorm_before", "attention", "layernorm_after", "intermediate"],
+    "Primus":                ["norm1", "attn", "norm2", "mlp"],
 }
 
 # (dot-path within block, attr name to store SSFLayer on the block)
@@ -55,6 +58,17 @@ SSF_TARGETS = {
         ("layernorm_after",           "ssf_norm2"),
         ("intermediate.dense",        "ssf_fc1"),
         ("output.dense",              "ssf_fc2"),
+    ],
+    "Primus": [
+        ("norm1",       "ssf_norm1"),
+        ("attn.q_proj", "ssf_q"),
+        ("attn.k_proj", "ssf_k"),
+        ("attn.v_proj", "ssf_v"),
+        ("attn.proj",   "ssf_proj"),
+        ("norm2",       "ssf_norm2"),
+        ("mlp.fc1_g",   "ssf_fc1_g"),
+        ("mlp.fc1_x",   "ssf_fc1_x"),
+        ("mlp.fc2",     "ssf_fc2"),
     ],
 }
 
@@ -104,7 +118,7 @@ def _infer_output_dim(module: nn.Module) -> int:
 
 
 def attach_ssf_with_hooks(model: nn.Module):
-    target_arch = MODEL_TO_ARCH_MAPPING[model.__class__.__name__]
+    target_arch = MODEL_TO_ARCH_MAPPING[backbone_arch_name(model)]
     block_markers = BLOCK_MARKERS[target_arch]
     ssf_targets = SSF_TARGETS[target_arch]
 
