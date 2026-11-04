@@ -207,6 +207,7 @@ def apply_peft(model: nn.Module, config: PeftConfig) -> nn.Module:
             model,
             bottleneck=config.bottleneck,
             dropout=config.dropout,
+            scale=config.scale,
             freeze_backbone=config.freeze_backbone,
         )
 
@@ -287,7 +288,13 @@ def _apply_partial_finetuning(model: nn.Module, config: PartialFinetuningConfig)
             for param in block.parameters():
                 param.requires_grad = True
 
-    # Always unfreeze norm + head
+    # Always unfreeze the head and the final norm after the blocks (not the norms inside frozen blocks)
     for name, param in model.named_parameters():
-        if any(sub in name for sub in ("norm", "fc_norm") + _HEAD_SUBSTRINGS):
+        if any(sub in name for sub in _HEAD_SUBSTRINGS):
             param.requires_grad = True
+    final_norm_owner = backbone.eva if hasattr(backbone, "eva") else backbone  # PRIMUS: .eva.norm
+    for attr in ("norm", "fc_norm", "layernorm"):
+        norm = getattr(final_norm_owner, attr, None)
+        if isinstance(norm, nn.Module):
+            for param in norm.parameters():
+                param.requires_grad = True

@@ -189,10 +189,11 @@ class AdaptFormerConfig(BaseModel):
 
 
 class ConvpassConfig(BaseModel):
-    """ConvPass: convolutional bypass adapter with spatial 2D processing."""
+    """ConvPass: convolutional bypass adapter (2D conv over the patch grid; 3D for PRIMUS)."""
     method: Literal["convpass"] = "convpass"
     bottleneck: int = Field(default=64, ge=1)
     dropout: float = Field(default=0.0, ge=0.0, lt=1.0)
+    scale: float = 1.0
     freeze_backbone: bool = True
 
 

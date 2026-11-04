@@ -46,17 +46,16 @@ class ConvpassModule(nn.Module):
     non-spatial role.
     """
 
-    def __init__(self, d_model: int, bottleneck: int, dropout: float = 0.0):
+    def __init__(self, d_model: int, bottleneck: int, dropout: float = 0.0, scale: float = 1.0):
         super().__init__()
-        self.down = nn.Linear(d_model, bottleneck)
-        self.conv = nn.Conv2d(bottleneck, bottleneck, kernel_size=3, padding=1)
-        self.up   = nn.Linear(bottleneck, d_model)
-        self.act  = nn.GELU()
-        self.drop = nn.Dropout(dropout)
+        self.down  = nn.Linear(d_model, bottleneck)
+        self.conv  = nn.Conv2d(bottleneck, bottleneck, kernel_size=3, padding=1)
+        self.up    = nn.Linear(bottleneck, d_model)
+        self.act   = nn.GELU()
+        self.drop  = nn.Dropout(dropout)
+        self.scale = scale
 
-        nn.init.kaiming_uniform_(self.down.weight, a=math.sqrt(5))
-        nn.init.zeros_(self.up.weight)
-        nn.init.zeros_(self.up.bias)
+        _init_convpass(self)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # x: [B, L, D]  — L = CLS + (optional register tokens) + patch tokens
@@ -67,7 +66,7 @@ class ConvpassModule(nn.Module):
         N_patch = H * H              # number of spatial patch tokens
         n_prefix = L - N_patch       # CLS + register tokens (1 standard, 5 for DINOv3)
 
-        h = self.drop(self.act(self.down(x)))       # [B, L, bottleneck]
+        h = self.act(self.down(x))                  # [B, L, bottleneck]
 
         prefix_h = h[:, :n_prefix, :]               # [B, n_prefix, bottleneck]
         patch_h  = h[:, n_prefix:, :]               # [B, N_patch,  bottleneck]
@@ -78,7 +77,8 @@ class ConvpassModule(nn.Module):
         patch_h = patch_h.reshape(B, -1, N_patch).permute(0, 2, 1)   # [B, N_patch, bottleneck]
 
         h = torch.cat([prefix_h, patch_h], dim=1)  # [B, L, bottleneck]
-        return self.up(h)                           # [B, L, D]
+        h = self.drop(self.act(h))                  # second GELU + dropout (matches official)
+        return self.up(h) * self.scale              # [B, L, D]
 
 
 class ConvpassModule3d(nn.Module):
@@ -89,18 +89,17 @@ class ConvpassModule3d(nn.Module):
     sets on every forward, so any input shape works.
     """
 
-    def __init__(self, d_model: int, bottleneck: int, dropout: float, grid_ctx: SimpleNamespace):
+    def __init__(self, d_model: int, bottleneck: int, dropout: float, scale: float, grid_ctx: SimpleNamespace):
         super().__init__()
-        self.down = nn.Linear(d_model, bottleneck)
-        self.conv = nn.Conv3d(bottleneck, bottleneck, kernel_size=3, padding=1)
-        self.up   = nn.Linear(bottleneck, d_model)
-        self.act  = nn.GELU()
-        self.drop = nn.Dropout(dropout)
+        self.down  = nn.Linear(d_model, bottleneck)
+        self.conv  = nn.Conv3d(bottleneck, bottleneck, kernel_size=3, padding=1)
+        self.up    = nn.Linear(bottleneck, d_model)
+        self.act   = nn.GELU()
+        self.drop  = nn.Dropout(dropout)
+        self.scale = scale
         self.grid_ctx = grid_ctx
 
-        nn.init.kaiming_uniform_(self.down.weight, a=math.sqrt(5))
-        nn.init.zeros_(self.up.weight)
-        nn.init.zeros_(self.up.bias)
+        _init_convpass(self)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # x: [B, L, D] — L = register tokens + D*H*W patch tokens (raster order)
@@ -108,12 +107,26 @@ class ConvpassModule3d(nn.Module):
         grid = self.grid_ctx.grid
         n_prefix = L - math.prod(grid)
 
-        h = self.drop(self.act(self.down(x)))      # [B, L, bottleneck]
+        h = self.act(self.down(x))                 # [B, L, bottleneck]
         prefix_h = h[:, :n_prefix, :]
         patch_h  = h[:, n_prefix:, :].transpose(1, 2).reshape(B, -1, *grid)  # [B, bottleneck, D, H, W]
         patch_h  = self.conv(patch_h).flatten(2).transpose(1, 2)             # [B, N_patch, bottleneck]
 
-        return self.up(torch.cat([prefix_h, patch_h], dim=1))               # [B, L, D]
+        h = self.drop(self.act(torch.cat([prefix_h, patch_h], dim=1)))      # second GELU + dropout
+        return self.up(h) * self.scale                                       # [B, L, D]
+
+
+def _init_convpass(module: nn.Module) -> None:
+    """Official ConvPass init: Xavier down-projection, conv starts as identity, zero up-projection."""
+    nn.init.xavier_uniform_(module.down.weight)
+    nn.init.zeros_(module.down.bias)
+    nn.init.zeros_(module.conv.weight)
+    center = tuple(k // 2 for k in module.conv.kernel_size)
+    with torch.no_grad():
+        module.conv.weight[(slice(None), slice(None)) + center] += torch.eye(module.conv.out_channels)
+    nn.init.zeros_(module.conv.bias)
+    nn.init.zeros_(module.up.weight)
+    nn.init.zeros_(module.up.bias)
 
 
 class Convpass:
@@ -136,16 +149,18 @@ class Convpass:
         self,
         bottleneck: int = 64,
         dropout: float = 0.0,
+        scale: float = 1.0,
         freeze_backbone: bool = True,
         *args, **kwargs,
     ):
-        attach_convpass_with_hooks(self.model, bottleneck, dropout, freeze_backbone)
+        attach_convpass_with_hooks(self.model, bottleneck, dropout, scale, freeze_backbone)
 
 
 def attach_convpass_with_hooks(
     model: nn.Module,
     bottleneck: int,
     dropout: float,
+    scale: float,
     freeze_backbone: bool,
 ):
     target_arch = MODEL_TO_ARCH_MAPPING[backbone_arch_name(model)]
@@ -172,9 +187,9 @@ def attach_convpass_with_hooks(
         d_model = ns[-1] if isinstance(ns, (list, tuple)) else int(ns)
 
         if grid_ctx is not None:
-            blk.convpass = ConvpassModule3d(d_model=d_model, bottleneck=bottleneck, dropout=dropout, grid_ctx=grid_ctx)
+            blk.convpass = ConvpassModule3d(d_model=d_model, bottleneck=bottleneck, dropout=dropout, scale=scale, grid_ctx=grid_ctx)
         else:
-            blk.convpass = ConvpassModule(d_model=d_model, bottleneck=bottleneck, dropout=dropout)
+            blk.convpass = ConvpassModule(d_model=d_model, bottleneck=bottleneck, dropout=dropout, scale=scale)
         blk._convpass_adapt_x = None
 
         # PRE-HOOK on norm2: capture x before LayerNorm, run conv bypass (no residual)
