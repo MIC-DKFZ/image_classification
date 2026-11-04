@@ -7,6 +7,7 @@ import re
 _logger = logging.getLogger(__name__)
 
 from glovita.configs.model import (
+    CuriaEncoderConfig,
     Dinov2EncoderConfig,
     Dinov3EncoderConfig,
     EncoderConfig,
@@ -260,6 +261,10 @@ def resolve_encoder_preprocessing_defaults(encoder_config: EncoderConfig) -> Pre
             std=(0.229, 0.224, 0.225),
             patch_size=_extract_patch_size_from_name(encoder_config.type),
         )
+
+    if isinstance(encoder_config, CuriaEncoderConfig):
+        # Curia normalizes each slice by its own z-score (see preprocess_curia_slices), not by fixed mean/std
+        return PreprocessingDefaults(image_size=512, resize_size=512, patch_size=(16, 16))
 
     if isinstance(encoder_config, PrimusEncoderConfig):
         return PreprocessingDefaults(

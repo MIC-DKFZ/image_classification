@@ -6,8 +6,10 @@ from glovita.configs.training import TrainingConfig
 from glovita.configs.task import TaskConfig
 from glovita.configs.optimizer import OptimizerConfig
 from glovita.configs.model import (
+    BagPoolHeadConfig,
     ClamHeadConfig,
     ClassificationHeadConfig,
+    CuriaEncoderConfig,
     Dinov2EncoderConfig,
     Dinov3EncoderConfig,
     FramewiseDecoder1DHeadConfig,
@@ -41,6 +43,7 @@ __all__ = [
     "ModelConfig",
     "HeadConfig",
     "ClassificationHeadConfig",
+    "BagPoolHeadConfig",
     "ClamHeadConfig",
     "FramewiseDecoder1DHeadConfig",
     "RegressionHeadConfig",
@@ -49,6 +52,7 @@ __all__ = [
     "TorchvisionEncoderConfig",
     "TorchvisionVideoEncoderConfig",
     "PytorchvideoEncoderConfig",
+    "CuriaEncoderConfig",
     "Dinov2EncoderConfig",
     "Dinov3EncoderConfig",
     "PrecomputedEncoderConfig",

@@ -4,6 +4,7 @@ from pathlib import Path
 
 import torch.nn as nn
 
+from glovita.models.img_encoder.curia import CuriaEncoder
 from glovita.models.img_encoder.dinov2 import Dinov2Encoder
 from glovita.models.img_encoder.dinov3 import Dinov3Encoder
 from glovita.models.img_encoder.dynamic import PrimusEncoder, ResidualEncoder
@@ -14,14 +15,17 @@ from glovita.models.img_encoder.torchvision import TorchvisionEncoder
 from glovita.models.img_encoder.transformer import TransformerEncoder
 from glovita.models.feature_aggregator import aggregate_features, aggregated_feature_dim
 from glovita.models.heads.classification import ClassificationHead
+from glovita.models.heads.mil.bag_pool import BagPoolHead
 from glovita.models.heads.mil.clam import CLAM_MB, CLAM_SB
 from glovita.models.heads.regression import RegressionHead
 from glovita.models.heads.video.framewise_decoder_1d import FramewiseDecoder1D
 from glovita.models.video_encoder.pytorchvideo import PytorchvideoEncoder
 from glovita.models.video_encoder.torchvision import TorchvisionVideoEncoder
 from glovita.configs.model import (
+    BagPoolHeadConfig,
     ClamHeadConfig,
     ClassificationHeadConfig,
+    CuriaEncoderConfig,
     Dinov2EncoderConfig,
     Dinov3EncoderConfig,
     FramewiseDecoder1DHeadConfig,
@@ -70,7 +74,7 @@ class ComposedModel(nn.Module):
         if isinstance(features, dict):
             if "mask" in features:
                 raise ValueError(
-                    "Bag-style feature inputs require a head that consumes raw bag features, such as `clam`."
+                    "Bag-style feature inputs require a head that consumes raw bag features, such as `clam` or `bag_pool`."
                 )
             tensor_features = features.get("features")
             if tensor_features is None:
@@ -138,6 +142,13 @@ def build_encoder(config) -> nn.Module:
             type=config.type,
             pretrained=config.pretrained,
             weight_dir=config.weight_dir,
+        )
+    if isinstance(config, CuriaEncoderConfig):
+        return CuriaEncoder(
+            type=config.type,
+            pretrained=config.pretrained,
+            input_channels=config.input_channels,
+            drop_path_rate=config.drop_path_rate,
         )
     if isinstance(config, ResidualEncoderConfig):
         return ResidualEncoder(
@@ -213,6 +224,14 @@ def build_head(config, input_dim: int, output_dim: int) -> nn.Module:
             topk_noise_std=config.topk_noise_std,
             topk_consistency_weight=config.topk_consistency_weight,
         )
+    if isinstance(config, BagPoolHeadConfig):
+        return BagPoolHead(
+            input_dim=input_dim,
+            num_classes=output_dim,
+            pooling=config.pooling,
+            dropout=config.dropout,
+            init_std=config.init_std,
+        )
     if isinstance(config, FramewiseDecoder1DHeadConfig):
         return FramewiseDecoder1D(
             num_classes=output_dim,
@@ -236,7 +255,7 @@ def use_finetuned_checkpoint(config: ModelConfig, checkpoint_path: Path, state: 
 
 def build_model(config: ModelConfig, output_dim: int) -> ComposedModel:
     encoder = build_encoder(config.encoder)
-    head_uses_raw_features = isinstance(config.head, (ClamHeadConfig, FramewiseDecoder1DHeadConfig))
+    head_uses_raw_features = isinstance(config.head, (ClamHeadConfig, BagPoolHeadConfig, FramewiseDecoder1DHeadConfig))
     if head_uses_raw_features:
         head_input_dim = encoder.output_dim
     else:

@@ -84,10 +84,12 @@ def patch_grid(shape, patch_size, overlap: float) -> np.ndarray:
 
 
 class VolumeDataset(Dataset):
-    def __init__(self, root: Path, images_dir: str, case_ids: list[str], fg_thresholds: dict[str, float | None]):
+    """Yields (case_id, volume, case_info) with case_info looked up per case (None if missing)."""
+
+    def __init__(self, root: Path, images_dir: str, case_ids: list[str], case_info: dict):
         self.img_dir = root / images_dir
         self.case_ids = case_ids
-        self.fg_thresholds = fg_thresholds
+        self.case_info = case_info
 
     def __len__(self):
         return len(self.case_ids)
@@ -95,7 +97,7 @@ class VolumeDataset(Dataset):
     def __getitem__(self, idx):
         case_id = self.case_ids[idx]
         img, _ = Blosc2IO.load(str(self.img_dir / f"{case_id}.b2nd"), mode="r")
-        return case_id, torch.from_numpy(img[...]), self.fg_thresholds.get(case_id)
+        return case_id, torch.from_numpy(img[...]), self.case_info.get(case_id)
 
 
 def _foreground_thresholds(root: Path, hu: float) -> dict[str, float | None]:
@@ -195,14 +197,17 @@ def extract(config: ExtractBagsConfig) -> None:
 # merge
 
 
-def _write_bags(path: Path, case_ids: list[str], labels: dict, case_dir: Path, attrs: dict) -> None:
+def _write_bags(
+    path: Path, case_ids: list[str], labels: dict, case_dir: Path, attrs: dict, feature_keys: tuple[str, ...] = ("features",)
+) -> None:
+    """Write one variable-size bag HDF5 file; the npz arrays in `feature_keys` are concatenated along the feature axis."""
     if not case_ids:
         print(f"{path}: no cases, skipped")
         return
     feats, coords, fg, ptr = [], [], [], [0]
     for c in case_ids:
         with np.load(case_dir / f"{c}.npz") as z:
-            feats.append(z["features"])
+            feats.append(np.concatenate([z[k] for k in feature_keys], axis=-1))
             coords.append(z["coords"])
             fg.append(z["fg_frac"])
         ptr.append(ptr[-1] + len(feats[-1]))
@@ -219,7 +224,9 @@ def _write_bags(path: Path, case_ids: list[str], labels: dict, case_dir: Path, a
     print(f"{path}: {len(case_ids)} bags, {ptr[-1]} instances")
 
 
-def merge(config: ExtractBagsConfig) -> None:
+def merge(config, out_dir: Path | None = None, feature_keys: tuple[str, ...] = ("features",)) -> None:
+    """Write bags_all.h5, test.h5 and fold_<k>/{train,val}.h5 from the per-case npz files to `out_dir` (default output_dir)."""
+    out_dir = out_dir or config.output_dir
     root = config.data_root_dir
     labels = json.loads((root / "labels.json").read_text())
     case_dir = config.output_dir / "cases"
@@ -230,17 +237,19 @@ def merge(config: ExtractBagsConfig) -> None:
 
     attrs = json.loads(next(config.output_dir.glob("extract_config_shard*.json")).read_text())
     attrs["data_root_dir"] = str(root)
-    _write_bags(config.output_dir / "bags_all.h5", all_ids, labels, case_dir, attrs)
+    attrs["feature_keys"] = list(feature_keys)
+    attrs["feature_dim"] = int(sum(np.load(case_dir / f"{all_ids[0]}.npz")[k].shape[-1] for k in feature_keys))
+    _write_bags(out_dir / "bags_all.h5", all_ids, labels, case_dir, attrs, feature_keys)
 
     splits = json.loads((root / "splits.json").read_text())
     splits = splits if isinstance(splits, list) else [splits]
     keep = set(all_ids)
     if "test" in splits[0]:
-        _write_bags(config.output_dir / "test.h5", [c for c in splits[0]["test"] if c in keep], labels, case_dir, attrs)
+        _write_bags(out_dir / "test.h5", [c for c in splits[0]["test"] if c in keep], labels, case_dir, attrs, feature_keys)
     for k, fold in enumerate(splits):
         for split in ("train", "val"):
             ids = [c for c in fold[split] if c in keep]
-            _write_bags(config.output_dir / f"fold_{k}" / f"{split}.h5", ids, labels, case_dir, attrs)
+            _write_bags(out_dir / f"fold_{k}" / f"{split}.h5", ids, labels, case_dir, attrs, feature_keys)
 
 
 def main(config: ExtractBagsConfig | None = None) -> None:

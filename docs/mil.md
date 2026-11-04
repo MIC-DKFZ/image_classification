@@ -9,7 +9,7 @@ MIL is currently supported for:
 - bags of precomputed features
 - the `precomputed_features` dataset config
 - the `precomputed` encoder
-- the `clam` head
+- the `clam` head and the `bag_pool` linear-probe head
 
 That means the active MIL workflow is feature-based, not raw-image-bag or
 raw-video-bag MIL.
@@ -21,6 +21,7 @@ The MIL path is built from:
 - [precomputed_features.py](../src/glovita/datasets/precomputed_features.py)
 - [precomputed.py](../src/glovita/models/img_encoder/precomputed.py)
 - [clam.py](../src/glovita/models/heads/mil/clam.py)
+- [bag_pool.py](../src/glovita/models/heads/mil/bag_pool.py)
 - [factory.py](../src/glovita/models/factory.py)
 - [factory.py](../src/glovita/datasets/factory.py)
 
@@ -108,6 +109,17 @@ Important options:
 - `topk_noise_std`
 - `topk_consistency_weight`
 
+## Linear Probe Head (`bag_pool`)
+
+[BagPoolHeadConfig](../src/glovita/configs/model.py) pools each bag over its valid
+instances (padding is masked) and applies one linear layer:
+
+- `pooling`: `mean` (default), `max`, or `mean_max` (both concatenated)
+- `dropout`, `init_std`
+
+Mean pooling plus a linear layer is the volume-level protocol of the Curia-2
+paper for slice-based models.
+
 ## Current CLAM Semantics
 
 The main bag prediction is computed from dense attention over the whole bag.
@@ -128,18 +140,18 @@ Important detail:
 
 ```bash
 glovita_train \
-  --data.dataset precomputed_features \
+  --dataloading.batch_size 8 \
+  data:precomputed-features-config \
   --data.data_root_dir . \
   --data.num_classes 2 \
   --data.train_features_file /path/to/train_bags.h5 \
   --data.val_features_file /path/to/val_bags.h5 \
-  --model.encoder.encoder_type precomputed \
+  model.encoder:precomputed-encoder-config \
   --model.encoder.feature_dim 1024 \
-  --model.head.head_type clam \
+  model.head:clam-head-config \
   --model.head.variant mb \
   --model.head.instance_eval \
-  --model.head.stochastic_topk \
-  --dataloading.batch_size 8
+  --model.head.stochastic_topk
 ```
 
 ## Practical Notes
@@ -193,6 +205,54 @@ glovita_extract_bags --stage merge \
 
 Train one fold with `--data.train_features_file fold_<k>/train.h5`,
 `--data.val_features_file fold_<k>/val.h5` and `--data.test_features_file test.h5`.
+
+## 2D Slice Bags with Curia
+
+`glovita_extract_slice_bags` ([extract_slice_bags.py](../src/glovita/cli/extract_slice_bags.py))
+turns a `generic_3d_dataset` into bags of 2D slice features with a frozen
+Curia / Curia-2 encoder ([curia.py](../src/glovita/models/img_encoder/curia.py),
+encoder type `curia`, Hugging Face `raidium/curia-2`, gated, research-only license):
+
+- volumes must be LPS-oriented `(C, z, y, x)`; slices are cut along `--plane`
+  (`axial` default, `coronal`, `sagittal`) and put into Curia's orientation
+  (PL axial, IL coronal, IP sagittal)
+- z-scored volumes are converted back to HU with `zscore_mean` / `zscore_std`
+  from `cases.csv`
+- each slice is preprocessed like the `CuriaImageProcessor`: bicubic resize to
+  512², clip at -1000 HU (`--no_clip_below_air` to skip), per-slice z-score
+- slices with less than `--min_foreground_fraction` pixels above
+  `--foreground_hu` are skipped; `--slice_step` keeps every n-th slice
+- the CLS token and the mean patch token of each slice are stored per case;
+  `--features` (`cls`, `patch_mean`, `cls_patch_mean`) picks what merge writes,
+  into `output_dir/<features>/` with the same file layout as `glovita_extract_bags`
+  (`coords` is the slice index)
+
+Point `--encoder.type` at a local copy of the model to avoid Hub downloads in jobs.
+Merging another feature set needs no re-extraction:
+
+```bash
+glovita_extract_slice_bags \
+  --data_root_dir /path/to/PANORAMA_median \
+  --output_dir /path/to/features/curia2_axial \
+  --encoder.type /path/to/pretrained_weights/curia-2 \
+  --stage extract --num_shards 4 --shard_id 0
+
+glovita_extract_slice_bags --stage merge --features cls_patch_mean \
+  --data_root_dir /path/to/PANORAMA_median \
+  --output_dir /path/to/features/curia2_axial
+```
+
+Linear probe on one fold (use `model.head:clam-head-config` for CLAM):
+
+```bash
+glovita_train logger:no-logger-config \
+  data:precomputed-features-config --data.data_root_dir . --data.num_classes 2 \
+  --data.train_features_file /path/to/features/curia2_axial/cls/fold_0/train.h5 \
+  --data.val_features_file /path/to/features/curia2_axial/cls/fold_0/val.h5 \
+  --data.test_features_file /path/to/features/curia2_axial/cls/test.h5 \
+  model.encoder:precomputed-encoder-config --model.encoder.feature_dim 768 \
+  model.head:bag-pool-head-config --model.head.pooling mean
+```
 
 ## Current Limitations
 

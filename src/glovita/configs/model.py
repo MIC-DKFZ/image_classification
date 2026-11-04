@@ -88,6 +88,16 @@ class Dinov3EncoderConfig(BaseModel):
     input_channels: int = Field(default=3, description="Number of input image channels.")
 
 
+class CuriaEncoderConfig(BaseModel):
+    """Curia / Curia-2 radiology foundation model (DINOv2 ViT on 1-channel 2D CT/MRI slices) from Hugging Face."""
+
+    encoder_type: Literal["curia"] = "curia"
+    type: str = Field(default="raidium/curia-2", description="Hugging Face model id (gated) or local directory with config.json and model.safetensors.")
+    pretrained: bool = Field(default=True, description="Load the pretrained weights. If False, only the architecture is taken from the config.")
+    input_channels: int = Field(default=1, description="Number of input channels. The 1-channel patch embedding is spread over all channels if this is larger.")
+    drop_path_rate: float = Field(default=0.0, ge=0.0, lt=1.0, description="Stochastic depth rate for fine-tuning (the checkpoint config stores the pretraining value 0.4).")
+
+
 class ResidualEncoderConfig(BaseModel):
     """Residual encoder for volumetric or image inputs built from dynamic-network-architectures."""
 
@@ -156,6 +166,7 @@ EncoderConfig = Annotated[
         PytorchvideoEncoderConfig,
         Dinov2EncoderConfig,
         Dinov3EncoderConfig,
+        CuriaEncoderConfig,
         ResidualEncoderConfig,
         PrimusEncoderConfig,
         Annotated[nnFoundationEncoderConfig, tyro.conf.subcommand(name="nnfoundation_encoder_config")],
@@ -198,6 +209,15 @@ class ClamHeadConfig(BaseModel):
     topk_consistency_weight: float = Field(default=1.0, ge=0.0, description="Weight of the stochastic top-k consistency penalty.")
 
 
+class BagPoolHeadConfig(BaseModel):
+    """Linear probe over bags of features: masked pooling over the instances, then a linear classifier."""
+
+    head_type: Literal["bag_pool"] = "bag_pool"
+    pooling: Literal["mean", "max", "mean_max"] = Field(default="mean", description="Pooling over the instances of a bag; mean_max concatenates mean and max.")
+    dropout: float = Field(default=0.0, ge=0.0, lt=1.0, description="Dropout applied before the classifier.")
+    init_std: float | None = Field(default=None, gt=0.0, description="If set, initialize the classifier weights from N(0, init_std) and the bias with zeros.")
+
+
 class FramewiseDecoder1DHeadConfig(BaseModel):
     """Framewise decoder head that consumes named video encoder stages."""
 
@@ -221,6 +241,7 @@ HeadConfig = Annotated[
     Union[
         ClassificationHeadConfig,
         ClamHeadConfig,
+        BagPoolHeadConfig,
         FramewiseDecoder1DHeadConfig,
         RegressionHeadConfig,
     ],
