@@ -40,6 +40,7 @@ from glovita.augmentation.mixup import mixup_criterion, mixup_data
 from glovita.metrics.balanced_accuracy import BalancedAccuracy
 from glovita.metrics.conf_mat import ConfusionMatrix
 from glovita.models.peft.gps import maybe_apply_gps
+from glovita.models.peft.adalora import maybe_setup_adalora
 from glovita.configs.data import DataConfig
 from glovita.configs.task import TaskConfig
 from glovita.configs.training import TrainingConfig
@@ -232,6 +233,12 @@ class Trainer:
             optimizer=optimizer,
             train_loader=train_loader,
             loss_fn=self._loss_for_calibration,
+            accelerator=self.accelerator,
+        )
+        maybe_setup_adalora(
+            model=model,
+            optimizer=optimizer,
+            total_steps=self.cfg.epochs * self._optimizer_steps_per_epoch(train_loader),
             accelerator=self.accelerator,
         )
 
@@ -522,6 +529,13 @@ class Trainer:
                 payload[key] = float(value)
         self._metrics_history[split].append(payload)
         self.metrics_path.write_text(json.dumps(self._metrics_history, indent=2))
+
+    def _optimizer_steps_per_epoch(self, train_loader) -> int:
+        """Optimizer steps in one training epoch (the last accumulation window may be partial)."""
+        batches = len(train_loader)
+        if self.cfg.train_steps_per_epoch is not None:
+            batches = min(batches, self.cfg.train_steps_per_epoch * self.cfg.gradient_accumulation_steps)
+        return math.ceil(batches / self.cfg.gradient_accumulation_steps)
 
     def _get_model_aux_loss(self, model: nn.Module) -> torch.Tensor | None:
         aux_loss = getattr(model, "latest_aux_loss", None)

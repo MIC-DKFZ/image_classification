@@ -1,3 +1,4 @@
+import torch
 from peft import get_peft_model, AdaLoraConfig
 from glovita.models.peft.arch import PRIMUS_MODULE_MAPPING, backbone_arch_name, resolve_target_modules
 
@@ -75,9 +76,10 @@ class AdaLoRA:
     dynamically pruning singular values based on importance scores, so rank
     budget is redistributed across layers during training rather than fixed.
 
-    Training note: the training loop must call
-        model.base_model.update_and_allocate(global_step)
-    at each optimiser step so importance scores are updated and rank is reallocated.
+    Training: `maybe_setup_adalora` (called by the trainer before the first step)
+    sets the step budget and runs `update_and_allocate` after every optimizer
+    step, so importance scores are updated and rank is reallocated. The
+    orthogonal regularization of P and Q is added to the model's auxiliary loss.
 
     Paper: https://arxiv.org/abs/2303.10512
     """
@@ -117,6 +119,9 @@ class AdaLoRA:
             beta2=adalora_beta2,
             tinit=adalora_tinit,
             deltaT=adalora_deltaT,
+            # Placeholder: AdaLoraConfig requires total_step > tinit + tfinal (tfinal defaults to 0);
+            # maybe_setup_adalora sets the real value.
+            total_step=adalora_tinit + 1,
         )
 
         self.model = get_peft_model(self.model, adalora_config)
@@ -134,20 +139,54 @@ class AdaLoRA:
             if any(sub in name for sub in unfreeze_subs):
                 param.requires_grad = True
 
-    def on_train_start(self):
-        total_steps = int(self.trainer.estimated_stepping_batches)
-        for config in self.model.peft_config.values():
-            config.total_step = total_steps
+        self._adalora_orth_reg_weight = adalora_orth_reg_weight
+        self.register_forward_hook(_add_orth_reg_loss)
 
-    def on_before_optimizer_step(self, optimizer):
-        if hasattr(self.model, "base_model"):
-            import torch
-            # kthvalue has no deterministic CUDA impl; disable briefly if needed
-            _det = torch.are_deterministic_algorithms_enabled()
-            if _det:
-                torch.use_deterministic_algorithms(False)
-            try:
-                self.model.base_model.update_and_allocate(self.global_step)
-            finally:
-                if _det:
-                    torch.use_deterministic_algorithms(True)
+
+def _add_orth_reg_loss(module, inputs, output):
+    """Add AdaLoRA's orthogonal regularization of P (lora_A) and Q (lora_B) to the auxiliary loss while training."""
+    weight = module._adalora_orth_reg_weight
+    if not module.training or weight == 0:
+        return
+    regs = []
+    for name, param in module.model.named_parameters():
+        if ("lora_A" in name or "lora_B" in name) and param.requires_grad:
+            cov = param @ param.T if "lora_A" in name else param.T @ param
+            regs.append(torch.norm(cov - torch.eye(cov.shape[0], device=cov.device, dtype=cov.dtype), p="fro"))
+    if regs:
+        reg = weight * torch.stack(regs).mean()
+        module.latest_aux_loss = reg if module.latest_aux_loss is None else module.latest_aux_loss + reg
+
+
+def maybe_setup_adalora(model, optimizer, total_steps: int, accelerator) -> None:
+    """Set AdaLoRA's step budget and run its rank allocation after every optimizer step."""
+    base_model = accelerator.unwrap_model(model)
+    if not hasattr(base_model, "_adalora_orth_reg_weight"):
+        return
+    peft_model = base_model.model
+    for config in peft_model.peft_config.values():
+        if total_steps <= config.tinit + config.tfinal:
+            raise ValueError(f"AdaLoRA needs more than tinit + tfinal = {config.tinit + config.tfinal} steps, got {total_steps}.")
+        config.total_step = total_steps
+
+    step = 0
+
+    def _after_step(optimizer, args, kwargs):
+        nonlocal step
+        # kthvalue has no deterministic CUDA impl; disable briefly if needed
+        det = torch.are_deterministic_algorithms_enabled()
+        if det:
+            torch.use_deterministic_algorithms(False)
+        try:
+            peft_model.base_model.update_and_allocate(step)
+        finally:
+            if det:
+                torch.use_deterministic_algorithms(True)
+        step += 1
+
+    # Hook the wrapped torch optimizer: Accelerate only calls its step() on real (synced) steps,
+    # and the hook runs before zero_grad(), so the gradients for the importance scores are still there.
+    getattr(optimizer, "optimizer", optimizer).register_step_post_hook(_after_step)
+
+    if accelerator.is_main_process:
+        print(f"[AdaLoRA] Rank allocation over {total_steps} optimizer steps.")
