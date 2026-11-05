@@ -325,19 +325,11 @@ def _build_precomputed_feature_datasets(
     config: DataConfig, encoder_preprocessing: dict | None = None
 ) -> tuple[Dataset, Dataset, Dataset]:
     _ = encoder_preprocessing
-    train_dataset = PrecomputedFeaturesDataset(
-        config.train_features_file,
-        **config.dataset_kwargs,
-    )
-    val_dataset = PrecomputedFeaturesDataset(
-        config.val_features_file,
-        **config.dataset_kwargs,
-    )
+    kwargs = {"preload": config.preload, **config.dataset_kwargs}
+    train_dataset = PrecomputedFeaturesDataset(config.train_features_file, **kwargs)
+    val_dataset = PrecomputedFeaturesDataset(config.val_features_file, **kwargs)
     if config.test_features_file is not None:
-        test_dataset = PrecomputedFeaturesDataset(
-            config.test_features_file,
-            **config.dataset_kwargs,
-        )
+        test_dataset = PrecomputedFeaturesDataset(config.test_features_file, **kwargs)
     else:
         test_dataset = val_dataset
     return train_dataset, val_dataset, test_dataset

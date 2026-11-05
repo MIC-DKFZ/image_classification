@@ -392,6 +392,52 @@ class _BaseClam(nn.Module):
             total_inst_loss = total_inst_loss / len(self.instance_classifiers)
         return total_inst_loss
 
+    def _instance_eval_batched(
+        self,
+        attention_weights: torch.Tensor,
+        projected_features: torch.Tensor,
+        label: torch.Tensor,
+        mask: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        """Instance loss of all bags at once: the same losses as `_instance_eval_single_bag`, averaged
+        over the batch, without per-bag host syncs. `attention_weights` is (B, branches, N),
+        `projected_features` (B, N, H). Returns None if a bag has fewer than k_sample instances,
+        which the per-bag path handles."""
+        k = self.k_sample
+        min_instances = attention_weights.shape[-1] if mask is None else int(mask.sum(dim=-1).min())
+        if min_instances < k:
+            return None
+
+        branches = [min(c, attention_weights.shape[1] - 1) for c in range(self.n_classes)]
+        scores = attention_weights[:, branches]  # (B, C, N): attention branch used by each class
+        top_scores, bottom_scores = scores, scores
+        if mask is not None:
+            valid = mask.unsqueeze(1)
+            top_scores = scores.masked_fill(~valid, torch.finfo(scores.dtype).min)
+            bottom_scores = scores.masked_fill(~valid, torch.finfo(scores.dtype).max)
+
+        def instance_logits(idx: torch.Tensor) -> torch.Tensor:
+            # (B, C, k) indices -> (B, C, k, 2) logits of each class's instance classifier
+            features = projected_features.unsqueeze(1).expand(-1, self.n_classes, -1, -1)
+            gathered = torch.gather(features, 2, idx.unsqueeze(-1).expand(-1, -1, -1, features.shape[-1]))
+            return torch.stack([clf(gathered[:, c]) for c, clf in enumerate(self.instance_classifiers)], dim=1)
+
+        def mean_ce(logits: torch.Tensor, target: int) -> torch.Tensor:
+            targets = torch.full(logits.shape[:3], target, dtype=torch.long, device=logits.device)
+            return F.cross_entropy(logits.flatten(0, 2), targets.flatten(), reduction="none").view(logits.shape[:3]).mean(-1)
+
+        top_logits = instance_logits(top_scores.topk(k, dim=-1).indices)
+        bottom_logits = instance_logits(bottom_scores.topk(k, dim=-1, largest=False).indices)
+        in_class = F.one_hot(label.view(-1), num_classes=self.n_classes).bool()  # (B, C)
+        # in-class: top-k are positives, bottom-k negatives (equal counts, so the mean of both halves);
+        # out-of-class (subtyping): top-k are negatives
+        out_of_class = mean_ce(top_logits, 0) if self.subtyping else torch.zeros_like(in_class, dtype=top_logits.dtype)
+        losses = torch.where(in_class, (mean_ce(top_logits, 1) + mean_ce(bottom_logits, 0)) / 2, out_of_class)
+        per_bag = losses.sum(dim=1)
+        if self.subtyping:
+            per_bag = per_bag / len(self.instance_classifiers)
+        return per_bag.mean()
+
     def _positive_negative_instance_loss(
         self,
         attention: torch.Tensor,
@@ -519,7 +565,8 @@ class _BaseClam(nn.Module):
                     attention_logits,
                     _normalize_attention_mask(mask, attention_logits),
                 )
-                for batch_idx in range(attention_logits.shape[0]):
+                instance_loss = self._instance_eval_batched(attention_weights, projected_features, label, mask)
+                for batch_idx in range(attention_logits.shape[0] if instance_loss is None else 0):
                     batch_losses.append(
                         self._instance_eval_single_bag(
                             attention_weights=attention_weights[batch_idx],
@@ -529,7 +576,6 @@ class _BaseClam(nn.Module):
                         )
                     )
                 valid_losses = [loss for loss in batch_losses if loss is not None]
-                instance_loss = None
                 if valid_losses:
                     instance_loss = torch.stack(valid_losses).mean()
             if instance_loss is not None and self.instance_loss_weight > 0:

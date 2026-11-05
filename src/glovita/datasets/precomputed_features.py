@@ -32,6 +32,7 @@ class PrecomputedFeaturesDataset(Dataset):
         label_key: str = "labels",
         bag_ptr_key: str = "bag_ptr",
         bag_lengths_key: str = "bag_lengths",
+        preload: bool = False,
     ):
         self.file_path = Path(file_path)
         self.feature_key = feature_key
@@ -49,6 +50,8 @@ class PrecomputedFeaturesDataset(Dataset):
             features = f[self.feature_key]
             labels = f[self.label_key]
             self.labels = labels[:].astype("int64")
+            # reading the whole array once avoids reopening and decompressing the file for every sample
+            self._features = features[:] if preload else None
             self._feature_shape = tuple(int(dim) for dim in features.shape)
             self.is_bag_dataset = False
             self.is_variable_bag_dataset = False
@@ -92,6 +95,12 @@ class PrecomputedFeaturesDataset(Dataset):
         return self._length
 
     def __getitem__(self, index: int):
+        if self._features is not None:
+            if self.is_variable_bag_dataset:
+                features = self._features[int(self.bag_ptr[index]) : int(self.bag_ptr[index + 1])]
+            else:
+                features = self._features[index]
+            return torch.from_numpy(features).float(), torch.tensor(self.labels[index], dtype=torch.long)
         with h5py.File(self.file_path, "r") as f:
             features_ds = f[self.feature_key]
             if self.is_variable_bag_dataset:

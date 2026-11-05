@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import math
 import sys
+import time
 from itertools import islice
 from pathlib import Path
 from typing import Optional
@@ -359,7 +360,9 @@ class Trainer:
             else:
                 self.train_metrics.update(gathered_y_hat, gathered_y)
 
-            pbar.set_postfix(**self._progress_postfix(loss, self.train_metrics, split="train"))
+            # computing the metrics is expensive (whole epoch so far), so only when the bar shows them
+            if _wants_postfix(pbar):
+                pbar.set_postfix(**self._progress_postfix(loss, self.train_metrics, split="train"))
 
             num_batches += 1
 
@@ -440,7 +443,8 @@ class Trainer:
                     if self.val_conf_mat is not None:
                         self.val_conf_mat.update(gathered_y_hat, gathered_y)
 
-                pbar.set_postfix(**self._progress_postfix(loss, self.val_metrics, split="val"))
+                if _wants_postfix(pbar):
+                    pbar.set_postfix(**self._progress_postfix(loss, self.val_metrics, split="val"))
 
                 num_batches += 1
 
@@ -673,6 +677,12 @@ class Trainer:
 # No-op progress wrapper for non-main processes
 # ---------------------------------------------------------------------------
 
+def _wants_postfix(pbar) -> bool:
+    """Whether the progress bar would show a postfix set now (plain tqdm bars always do)."""
+    wants = getattr(pbar, "wants_postfix", None)
+    return True if wants is None else wants()
+
+
 class _NoProgress:
     """Iterable with a no-op ``set_postfix`` for processes that do not show progress."""
 
@@ -681,6 +691,9 @@ class _NoProgress:
 
     def __iter__(self):
         return iter(self._iterable)
+
+    def wants_postfix(self) -> bool:
+        return False
 
     def set_postfix(self, **kwargs):
         pass
@@ -706,6 +719,9 @@ class _ThrottledTqdm:
             self._step += 1
             yield item
 
+    def wants_postfix(self) -> bool:
+        return self._should_update()
+
     def set_postfix(self, **kwargs):
         if self._should_update():
             self._pbar.set_postfix(**kwargs)
@@ -728,6 +744,8 @@ class _ThrottledTqdm:
 class _RichProgress:
     """Rich-backed iterable with a tqdm-like ``set_postfix`` API."""
 
+    POSTFIX_INTERVAL_S = 0.5
+
     def __init__(
         self,
         iterable,
@@ -739,6 +757,7 @@ class _RichProgress:
         self._iterable = iterable
         self._style = style
         self._split = split or ""
+        self._last_postfix = None
         rich_desc = f"[{style}]{desc}[/{style}]" if style else desc
         self._progress = Progress(
             TextColumn("[progress.description]{task.description}"),
@@ -767,6 +786,14 @@ class _RichProgress:
             for item in self._iterable:
                 yield item
                 self._progress.advance(self._task_id)
+
+    def wants_postfix(self) -> bool:
+        # the first step, then at most every POSTFIX_INTERVAL_S; a final update may be up to that old
+        now = time.monotonic()
+        if self._last_postfix is not None and now - self._last_postfix < self.POSTFIX_INTERVAL_S:
+            return False
+        self._last_postfix = now
+        return True
 
     def set_postfix(self, **kwargs):
         style = self._style

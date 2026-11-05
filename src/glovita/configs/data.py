@@ -294,6 +294,7 @@ class PrecomputedFeaturesConfig(BaseDataConfig):
     train_features_file: Path = Field(description="HDF5 file containing training features and labels.")
     val_features_file: Path = Field(description="HDF5 file containing validation features and labels.")
     test_features_file: Path | None = Field(default=None, description="Optional HDF5 file containing test features and labels.")
+    preload: bool = Field(default=False, description="Load each feature file into memory once instead of reading it from disk for every sample.")
 
 
 # ---------------------------------------------------------------------------

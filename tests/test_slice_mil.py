@@ -47,3 +47,21 @@ def test_preprocess_curia_slices():
     assert torch.allclose(out[:2].mean(dim=(1, 2, 3)), torch.zeros(2), atol=1e-4)
     assert torch.allclose(out[:2].std(dim=(1, 2, 3)), torch.ones(2), atol=1e-4)
     assert torch.allclose(out[2], torch.zeros_like(out[2]), atol=1e-4)
+
+
+def test_precomputed_bags_preload_matches_disk(tmp_path):
+    import h5py
+    import numpy as np
+
+    from glovita.datasets.precomputed_features import PrecomputedFeaturesDataset
+
+    path = tmp_path / "bags.h5"
+    with h5py.File(path, "w") as f:
+        f["features"] = np.random.default_rng(0).standard_normal((9, 4)).astype(np.float16)
+        f["labels"] = np.array([0, 1, 1])
+        f["bag_ptr"] = np.array([0, 2, 7, 9])
+    disk, memory = PrecomputedFeaturesDataset(path), PrecomputedFeaturesDataset(path, preload=True)
+    for i in range(3):
+        (a, la), (b, lb) = disk[i], memory[i]
+        assert torch.equal(a, b) and la == lb
+    assert memory[1][0].shape == (5, 4) and memory[1][0].dtype == torch.float32
