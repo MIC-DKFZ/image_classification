@@ -162,6 +162,18 @@ glovita_train \
 - `model.feature_aggregation_method` is ignored by `clam`
 - `full_finetuning` is the right PEFT config for this path unless you are
   reconstructing a checkpoint with a different PEFT method
+- `--data.preload` reads each feature file into memory once instead of reopening
+  and decompressing it for every bag (needed for good GPU utilization)
+- `--data.standardize_features` z-scores every feature channel with the mean and
+  std over all instances of the training file and applies the same statistics to
+  val and test (`glovita_infer` recomputes them from the run's training file).
+  Use it when the features are badly scaled: frozen nnFoundationCNN bags are a
+  nearly constant vector (values ~0.005, ~4% spread over patches), and neither
+  `bag_pool` nor `clam` learns from them without it
+- the right learning rate depends on the feature scale. On PANORAMA (AdamW,
+  100 epochs) `bag_pool` needed ~1e-2 on raw nnFoundationViT / Curia-2 features
+  (1e-4 underfits) and ~1e-3 once standardized; `clam` on standardized features
+  overfit from 1e-4 upwards and worked best around 3e-5
 
 ## 3D Bags from Volumes
 
