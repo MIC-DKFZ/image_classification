@@ -113,9 +113,14 @@ def extract(config: ExtractSliceBagsConfig) -> None:
     if not hu_params:
         print("no zscore_mean/zscore_std in cases.csv: volumes are taken to be in HU")
     loader = DataLoader(VolumeDataset(root, config.images_dir, todo, hu_params), batch_size=None, num_workers=config.num_workers)
+    instance_size = [-1, -1, -1]  # instance geometry for glovita_explain_mil: one voxel thick along the plane axis
+    instance_size[{"axial": 0, "coronal": 1, "sagittal": 2}[config.plane]] = 1
     meta = {
         "encoder": config.encoder.type,
         "plane": config.plane,
+        "instance_size": instance_size,
+        "image_axes": "zyx",
+        "images_dir": config.images_dir,
         "slice_step": config.slice_step,
         "image_size": config.image_size,
         "clip_below_air": config.clip_below_air,

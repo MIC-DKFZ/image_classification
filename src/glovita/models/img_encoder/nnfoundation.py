@@ -13,7 +13,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from glovita.models.img_encoder.dynamic import primus_forward_features
+from glovita.models.img_encoder.dynamic import primus_forward_token_grid
 
 
 _PRIMUS_MODULE = "dynamic_network_architectures.architectures.primus"
@@ -270,11 +270,15 @@ class nnFoundationEncoder(nn.Module):
         self.features_are_tokens = False
 
     def forward_features(self, x: torch.Tensor) -> torch.Tensor:
+        features = self.forward_token_grid(x)
+        return features.mean(dim=tuple(range(2, features.ndim)))
+
+    def forward_token_grid(self, x: torch.Tensor) -> torch.Tensor:
+        """Output tokens (PRIMUS) or last-stage feature map (ResEnc) as (B, D, *grid); forward_features is their mean."""
         from dynamic_network_architectures.architectures.primus import Primus
 
         # PEFT (e.g. LoRA) wraps the network; its adapters live inside the base model.
         model = self.model.get_base_model() if hasattr(self.model, "get_base_model") else self.model
         if isinstance(model, Primus):
-            return primus_forward_features(model, x)
-        features = model.encoder(x)
-        return features.mean(dim=tuple(range(2, features.ndim)))
+            return primus_forward_token_grid(model, x)
+        return model.encoder(x)

@@ -186,7 +186,9 @@ output_dir/
 ```
 
 The HDF5 files use the variable-size bag layout plus `case_ids`, `coords`
-(patch start in voxels, `(z, y, x)`) and `fg_frac`.
+(patch start in voxels, `(z, y, x)`) and `fg_frac`. The file attributes describe the
+instance geometry (`instance_size`, `image_axes`, `images_dir`, `data_root_dir`) that
+[mil_explain.md](mil_explain.md) uses to place the instances on the images.
 
 Extraction can be sharded over several GPUs or jobs; merge once all shards are done:
 
@@ -218,6 +220,10 @@ glovita_infer --exp_dir /path/to/exp_dir/precomputed_features/<group> --split va
 glovita_infer --exp_dir /path/to/exp_dir/precomputed_features/<group> --split test \
   --pred_output /path/to/test_preds.pt
 ```
+
+Explain the predictions (which patches speak for or against a class, faithfulness,
+agreement with masks, figures) with `glovita_explain_mil`, see
+[mil_explain.md](mil_explain.md).
 
 ## 2D Slice Bags with Curia
 
@@ -274,5 +280,6 @@ glovita_train logger:no-logger-config \
 
 ## Related Docs
 
+- [mil_explain.md](mil_explain.md): explanations of MIL predictions
 - [precomputed_features.md](precomputed_features.md): HDF5 file formats and feature extraction
 - [../README.md](../README.md): overall config and CLI model

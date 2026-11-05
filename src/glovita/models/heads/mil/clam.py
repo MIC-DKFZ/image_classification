@@ -89,6 +89,15 @@ class FeaturePrep(nn.Module):
             x = F.normalize(x, p=2, dim=-1)
         return x
 
+    def linearized(self, x: torch.Tensor) -> torch.Tensor:
+        """Forward with the LayerNorm std and the L2 norm held constant (LN-rule of LRP), which makes it affine in x."""
+        ln = self.layer_norm
+        std = (x.var(dim=-1, unbiased=False, keepdim=True) + ln.eps).sqrt().detach()
+        x = (x - x.mean(dim=-1, keepdim=True)) / std * ln.weight + ln.bias
+        if self.l2_normalize:
+            x = x / x.norm(p=2, dim=-1, keepdim=True).clamp_min(1e-12).detach()
+        return x
+
 
 class AttnNet(nn.Module):
     def __init__(self, input_dim: int, hidden_dim: int, dropout: float, n_classes: int):
@@ -622,6 +631,59 @@ class _BaseClam(nn.Module):
         logits = self._bag_logits(bag_features)
         return logits, attention_logits
 
+    # explanations (used by glovita.explain)
+
+    def instance_embedding(self, features: torch.Tensor) -> torch.Tensor:
+        """Projected instances h' = ReLU(W prep(x)) that the attention pooling averages."""
+        return self.attention_net[:-1](features)
+
+    def forward_from_embedding(self, hidden: torch.Tensor) -> torch.Tensor:
+        """Bag logits from unpadded projected instances (N, H) or (B, N, H)."""
+        raw_attention, _ = self.attention_net[-1](hidden)
+        attention = torch.softmax(raw_attention.transpose(-1, -2), dim=-1)
+        return self._bag_logits(torch.matmul(attention, hidden))
+
+    def lrp_linearized(self, features: torch.Tensor) -> torch.Tensor:
+        """Pre-activations of h' with the normalisation denominators held constant: affine in the instance features."""
+        x = features
+        for module in self.attention_net[:-1]:
+            if isinstance(module, FeaturePrep):
+                x = module.linearized(x)
+            elif isinstance(module, nn.Linear):
+                return module(x)
+        raise RuntimeError("CLAM attention net has no instance projection layer.")
+
+    @torch.no_grad()
+    def explain_instances(self, features: torch.Tensor, target: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Explain the score `target @ logits` of one unpadded bag (N, D) with xMIL-LRP (Hense et al., NeurIPS 2024).
+
+        The attention weights (AH-rule) and the norm inside a cosine classifier (LN-rule) are held constant,
+        so the score is linear in the projected instances and decomposes exactly: score = sum(lrp) + bias.
+        `lrp_scale` (N, H) is the relevance per unit of the pre-activations returned by `lrp_linearized`
+        (zero for inactive ReLU units); it carries the relevance further into the instance features.
+        """
+        hidden = self.instance_embedding(features)
+        raw_attention, _ = self.attention_net[-1](hidden)
+        attention = torch.softmax(raw_attention.transpose(0, 1), dim=-1)  # (K, N), K attention branches
+        bag = attention @ hidden
+        weight, bias = self._linearized_classifier(bag)  # (C, K, H), (C,)
+        target = target.to(hidden)
+        scale = attention.transpose(0, 1) @ torch.einsum("c,ckh->kh", target, weight)  # (N, H)
+        explained_class = int(target.argmax())
+        instance_logits = self.instance_classifiers[min(explained_class, len(self.instance_classifiers) - 1)](hidden)
+        return {
+            "score": target @ self._bag_logits(bag).reshape(-1),
+            "bias": target @ bias,
+            "lrp": (scale * hidden).sum(dim=-1),
+            "lrp_scale": scale * (hidden > 0),
+            "attention": attention[min(explained_class, attention.shape[0] - 1)],
+            "instance": instance_logits[:, 1] - instance_logits[:, 0],
+        }
+
+    def _linearized_classifier(self, bag_features: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Weights (C, K, H) and bias (C,) of the bag classifier, linear in the K branch features for a fixed bag."""
+        raise NotImplementedError
+
 
 class CLAM_SB(_BaseClam):
     def _attention_branches(self, n_classes: int) -> int:
@@ -644,6 +706,13 @@ class CLAM_SB(_BaseClam):
         if bag_features.dim() == 3:
             bag_features = bag_features.squeeze(1)
         return self.classifiers(bag_features)
+
+    def _linearized_classifier(self, bag_features: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        classifier = self.classifiers
+        if isinstance(classifier, CosineClassifier):
+            weight = classifier.scale * F.normalize(classifier.weight, dim=-1) / bag_features[0].norm().clamp_min(1e-12)
+            return weight.unsqueeze(1), weight.new_zeros(weight.shape[0])
+        return classifier.weight.unsqueeze(1), classifier.bias
 
 
 class CLAM_MB(_BaseClam):
@@ -672,3 +741,15 @@ class CLAM_MB(_BaseClam):
         for class_index, classifier in enumerate(self.classifiers):
             logits[:, class_index] = classifier(bag_features[:, class_index, :]).squeeze(-1)
         return logits
+
+    def _linearized_classifier(self, bag_features: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        weight = bag_features.new_zeros(self.n_classes, *bag_features.shape)
+        bias = bag_features.new_zeros(self.n_classes)
+        for class_index, classifier in enumerate(self.classifiers):
+            if isinstance(classifier, CosineBinaryHead):
+                norm = bag_features[class_index].norm().clamp_min(1e-12)
+                weight[class_index, class_index] = classifier.scale * F.normalize(classifier.weight[0], dim=-1) / norm
+            else:
+                weight[class_index, class_index] = classifier.weight[0]
+                bias[class_index] = classifier.bias[0]
+        return weight, bias

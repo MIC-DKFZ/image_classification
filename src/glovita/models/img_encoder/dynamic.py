@@ -42,7 +42,13 @@ def _get_nonlin(nonlin: Literal["relu", "leaky_relu", "gelu"]):
 
 def primus_forward_features(model: nn.Module, x: torch.Tensor) -> torch.Tensor:
     """Run the PRIMUS patch embedding + EVA encoder and average the patch tokens."""
+    return primus_forward_token_grid(model, x).flatten(2).mean(dim=2)
+
+
+def primus_forward_token_grid(model: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    """Run the PRIMUS patch embedding + EVA encoder; returns the output patch tokens as a grid (B, D, *grid)."""
     x = model.down_projection(x)
+    grid = x.shape[2:]
     x = x.flatten(2).transpose(1, 2)
 
     register_tokens = getattr(model, "register_tokens", None)
@@ -53,7 +59,7 @@ def primus_forward_features(model: nn.Module, x: torch.Tensor) -> torch.Tensor:
     if register_tokens is not None:
         x = x[:, register_tokens.shape[1] :]
 
-    return x.mean(dim=1)
+    return x.transpose(1, 2).reshape(x.shape[0], x.shape[2], *grid)
 
 
 class ResidualEncoder(nn.Module):

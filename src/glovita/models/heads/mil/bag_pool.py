@@ -47,3 +47,30 @@ class BagPoolHead(nn.Module):
     def forward(self, x: torch.Tensor | dict[str, torch.Tensor], *, label: torch.Tensor | None = None) -> torch.Tensor:
         _ = label  # bag labels are only used by heads with auxiliary losses
         return self.fc(self.dropout(self.pool(x)))
+
+    # explanations (used by glovita.explain)
+
+    def lrp_linearized(self, features: torch.Tensor) -> torch.Tensor:
+        """The pooled feature is linear in the instance features, so these carry the relevance directly."""
+        return features
+
+    @torch.no_grad()
+    def explain_instances(self, features: torch.Tensor, target: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Exact decomposition of the score `target @ logits` of one unpadded bag (N, D): score = sum(lrp) + bias.
+
+        Mean pooling gives every instance the share w . x_i / N; max pooling gives each feature channel's
+        contribution to the instance holding the maximum. `lrp_scale` (N, D) is the relevance per unit feature.
+        """
+        num_instances, dim = features.shape
+        weight = target.to(features) @ self.fc.weight
+        scale = torch.zeros_like(features)
+        if self.pooling in ("mean", "mean_max"):
+            scale += weight[:dim] / num_instances
+        if self.pooling in ("max", "mean_max"):
+            scale[features.argmax(dim=0), torch.arange(dim)] += weight[-dim:]
+        return {
+            "score": target.to(features) @ self(features)[0],
+            "bias": target.to(features) @ self.fc.bias,
+            "lrp": (scale * features).sum(dim=-1),
+            "lrp_scale": scale,
+        }
