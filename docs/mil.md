@@ -204,7 +204,20 @@ glovita_extract_bags --stage merge \
 ```
 
 Train one fold with `--data.train_features_file fold_<k>/train.h5`,
-`--data.val_features_file fold_<k>/val.h5` and `--data.test_features_file test.h5`.
+`--data.val_features_file fold_<k>/val.h5` and `--data.test_features_file test.h5`,
+and pass `--data.fold <k>`: feature files ignore it, but it names the run directory
+(`exp_dir/precomputed_features/<group>/<k>`) and adds a `fold_<k>` logger tag.
+Without it every fold runs as fold `0`; a run whose directory is already taken
+logs to a fresh `<fold>_<time>_<id>` sibling instead of overwriting it.
+
+Evaluate the last checkpoints of all folds on their own validation data, without
+touching the test file, or on the test set with a fold ensemble:
+
+```bash
+glovita_infer --exp_dir /path/to/exp_dir/precomputed_features/<group> --split val
+glovita_infer --exp_dir /path/to/exp_dir/precomputed_features/<group> --split test \
+  --pred_output /path/to/test_preds.pt
+```
 
 ## 2D Slice Bags with Curia
 
@@ -249,7 +262,7 @@ glovita_train logger:no-logger-config \
   data:precomputed-features-config --data.data_root_dir . --data.num_classes 2 \
   --data.train_features_file /path/to/features/curia2_axial/cls/fold_0/train.h5 \
   --data.val_features_file /path/to/features/curia2_axial/cls/fold_0/val.h5 \
-  --data.test_features_file /path/to/features/curia2_axial/cls/test.h5 \
+  --data.test_features_file /path/to/features/curia2_axial/cls/test.h5 --data.fold 0 \
   model.encoder:precomputed-encoder-config --model.encoder.feature_dim 768 \
   model.head:bag-pool-head-config --model.head.pooling mean
 ```
@@ -257,8 +270,6 @@ glovita_train logger:no-logger-config \
 ## Current Limitations
 
 - active MIL support is feature-based, not raw-bag image/video MIL
-- inference and evaluation tooling is primarily oriented around standard
-  classification use cases
 - there is no separate generic MIL dataset abstraction yet
 
 ## Related Docs

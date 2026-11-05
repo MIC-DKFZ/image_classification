@@ -50,6 +50,7 @@ class PrecomputedFeaturesDataset(Dataset):
             features = f[self.feature_key]
             labels = f[self.label_key]
             self.labels = labels[:].astype("int64")
+            self.case_ids = [c.decode() if isinstance(c, bytes) else str(c) for c in f["case_ids"][:]] if "case_ids" in f else None
             # reading the whole array once avoids reopening and decompressing the file for every sample
             self._features = features[:] if preload else None
             self._feature_shape = tuple(int(dim) for dim in features.shape)

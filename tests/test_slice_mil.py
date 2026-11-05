@@ -65,3 +65,12 @@ def test_precomputed_bags_preload_matches_disk(tmp_path):
         (a, la), (b, lb) = disk[i], memory[i]
         assert torch.equal(a, b) and la == lb
     assert memory[1][0].shape == (5, 4) and memory[1][0].dtype == torch.float32
+
+
+def test_claim_log_dir_never_shares(tmp_path):
+    from glovita.cli.train import claim_log_dir
+
+    first = claim_log_dir(tmp_path / "group", "0")
+    second = claim_log_dir(tmp_path / "group", "0")
+    assert first == tmp_path / "group" / "0"
+    assert second != first and second.parent == first.parent and second.name.startswith("0_")

@@ -4,6 +4,8 @@ import json
 import os
 import platform
 import sys
+import uuid
+from datetime import datetime
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
@@ -107,10 +109,26 @@ def _resolve_effective_logger_config(config: RootConfig, group: str) -> dict:
     return logger_cfg
 
 
+def claim_log_dir(base: Path, fold: str) -> Path:
+    """Create `base/fold`, or a fresh `base/fold_<time>_<id>` if another run already uses it.
+
+    Jobs that share a logger group and fold name (e.g. one job per CV fold of precomputed features,
+    which all run as fold "0") must not write into each other's directory; mkdir is atomic.
+    """
+    base.mkdir(parents=True, exist_ok=True)
+    log_dir = base / fold
+    try:
+        log_dir.mkdir()
+    except FileExistsError:
+        log_dir = base / f"{fold}_{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:6]}"
+        log_dir.mkdir()
+        print(f"{base / fold} is used by another run; logging to {log_dir}")
+    return log_dir
+
+
 def run_fold(config: RootConfig, fold: str, group: str) -> None:
     effective_group = group
-    log_dir = config.get_run_log_dir(effective_group) / fold
-    log_dir.mkdir(parents=True, exist_ok=True)
+    log_dir = claim_log_dir(config.get_run_log_dir(effective_group), fold)
     extra_tags = [f"fold_{fold}"] if (config.training.cv_folds > 1 or config.data.fold is not None) else []
     logger = build_logger(
         config.logger,

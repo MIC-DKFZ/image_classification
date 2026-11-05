@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import List, Literal, Optional
 
@@ -10,6 +11,7 @@ from glovita.configs.cli import parse_cli
 from glovita.configs.data import DataConfig
 from glovita.configs.dataloading import DataloadingConfig
 from glovita.configs.root import resolve_encoder_input_shape
+from glovita.configs.task import TaskConfig
 from glovita.datasets.factory import build_dataloaders
 from glovita.models.factory import use_finetuned_checkpoint
 from glovita.models.preprocessing import resolve_encoder_preprocessing_defaults
@@ -20,26 +22,35 @@ class InferConfig(BaseModel):
 
     exp_dir: Path = Field(
         default=Path("./experiments"),
-        description="Run directory containing checkpoints/ or fold subdirectories with checkpoints/.",
+        description="Run directory, or any parent of run directories; checkpoints are searched recursively.",
     )
-    data: DataConfig = Field(
-        description="Dataset configuration used to build the evaluation dataloader.",
+    data: Optional[DataConfig] = Field(
+        default=None,
+        description="Dataset configuration for evaluation. None evaluates each run on the data in its own config.json.",
     )
     dataloading: DataloadingConfig = Field(
         default_factory=DataloadingConfig,
         description="Dataloader settings for inference.",
     )
-    metrics: List[str] = Field(
-        default_factory=lambda: ["acc", "f1"],
-        description="Metric names to compute on the test set. Common values: acc, f1, mse, mae.",
+    split: Literal["test", "val"] = Field(
+        default="test",
+        description="Split to evaluate. val scores each run on its own validation data (no ensemble); test also ensembles all runs.",
+    )
+    metrics: Optional[List[str]] = Field(
+        default=None,
+        description="Metric names (acc, balanced_acc, f1, pr, auroc, ap, mse, mae, ...). None uses the metrics the run was trained with.",
     )
     fold: Optional[str] = Field(
         default=None,
-        description="Specific fold to evaluate. If unset, infer scans all fold subdirectories and ensembles their checkpoints when available.",
+        description="Only evaluate run directories with this fold name.",
     )
     checkpoint: Literal["last", "best"] = Field(
         default="last",
         description="Which checkpoint to evaluate: last.pt or best.pt.",
+    )
+    include_incomplete: bool = Field(
+        default=False,
+        description="Also evaluate checkpoints of runs that stopped before their last epoch (skipped by default).",
     )
     pred_output: Optional[Path] = Field(
         default=None,
@@ -48,16 +59,13 @@ class InferConfig(BaseModel):
 
 
 def _collect_checkpoints(exp_dir: Path, fold: Optional[str], checkpoint: str = "last") -> List[Path]:
-    filename = f"{checkpoint}.pt"
+    candidates = sorted(exp_dir.glob(f"**/checkpoints/{checkpoint}.pt"))
     if fold is not None:
-        candidates = list((exp_dir / fold / "checkpoints").glob(filename))
-    else:
-        candidates = list(exp_dir.glob(f"*/checkpoints/{filename}"))
-        if not candidates:
-            candidates = list((exp_dir / "checkpoints").glob(filename))
+        # run directories are named <fold> or, if that was taken, <fold>_<time>_<id>
+        candidates = [c for c in candidates if c.parent.parent.name.split("_")[0] == fold]
     if not candidates:
-        raise FileNotFoundError(f"No '{filename}' checkpoints found under {exp_dir}")
-    return sorted(candidates)
+        raise FileNotFoundError(f"No '{checkpoint}.pt' checkpoints found under {exp_dir}")
+    return candidates
 
 
 def _load_run_config(ckpt_path: Path):
@@ -70,12 +78,11 @@ def _load_run_config(ckpt_path: Path):
     return RootConfig.model_validate_json(config_file.read_text())
 
 
-def _load_model(ckpt_path: Path) -> torch.nn.Module:
+def _load_model(ckpt_path: Path, state: dict) -> torch.nn.Module:
     from glovita.models.factory import build_model
     from glovita.models.peft.registry import apply_peft
 
     run_config = _load_run_config(ckpt_path)
-    state = torch.load(ckpt_path, map_location="cpu", mmap=True)
     output_dim = getattr(run_config.data, "num_classes", 1)
     model = build_model(use_finetuned_checkpoint(run_config.model, ckpt_path, state), output_dim=output_dim)
     model = apply_peft(model, run_config.peft)
@@ -85,6 +92,46 @@ def _load_model(ckpt_path: Path) -> torch.nn.Module:
     return model
 
 
+def _to_device(x, device: torch.device):
+    # MIL bag batches are dicts of padded features and masks
+    if isinstance(x, dict):
+        return {k: v.to(device) for k, v in x.items()}
+    return x.to(device)
+
+
+def _build_loader(data_config, run_config, ckpt_path: Path, state: dict, dataloading: DataloadingConfig, split: str):
+    model_config = use_finetuned_checkpoint(run_config.model, ckpt_path, state)
+    resolve_encoder_input_shape(data_config, model_config)
+    encoder_preprocessing = resolve_encoder_preprocessing_defaults(model_config.encoder).as_kwargs()
+    _, val_loader, test_loader = build_dataloaders(data_config, dataloading, encoder_preprocessing=encoder_preprocessing)
+    loader = val_loader if split == "val" else test_loader
+    if loader is None:
+        raise ValueError(f"Dataset {data_config.dataset!r} has no {split} split to evaluate.")
+    return loader
+
+
+def _probabilities(logits: torch.Tensor, task: str, subtask: str) -> torch.Tensor | None:
+    if task == "Regression":
+        return None
+    if subtask == "multilabel":
+        return logits.sigmoid()
+    return logits.softmax(dim=1)
+
+
+def _compute_metrics(metric_names: List[str], data_config, outputs: torch.Tensor, labels: torch.Tensor) -> dict[str, float]:
+    from glovita.training.trainer import build_metrics
+
+    collection = build_metrics(TaskConfig(metrics=metric_names), data_config, prefix="")
+    results = collection(outputs, labels)
+    return {k: v.item() for k, v in results.items() if v.numel() == 1}
+
+
+def _print_metrics(title: str, results: dict[str, float]) -> None:
+    print(f"\n{title}")
+    for k, v in results.items():
+        print(f"  {k}: {v:.4f}")
+
+
 @torch.no_grad()
 def run_inference(config: InferConfig) -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -92,93 +139,91 @@ def run_inference(config: InferConfig) -> None:
     ckpt_paths = _collect_checkpoints(config.exp_dir, config.fold, config.checkpoint)
     print(f"Found {len(ckpt_paths)} checkpoint(s).")
 
-    reference_run_config = _load_run_config(ckpt_paths[0])
-    reference_model_config = use_finetuned_checkpoint(
-        reference_run_config.model, ckpt_paths[0], torch.load(ckpt_paths[0], map_location="cpu", mmap=True)
-    )
-    resolve_encoder_input_shape(config.data, reference_model_config)
-    encoder_preprocessing = resolve_encoder_preprocessing_defaults(reference_model_config.encoder).as_kwargs()
-    _, _, test_loader = build_dataloaders(
-        config.data,
-        config.dataloading,
-        encoder_preprocessing=encoder_preprocessing,
-    )
-    if test_loader is None:
-        raise ValueError(f"Dataset {config.data.dataset!r} has no test split to evaluate.")
-
-    task = reference_run_config.data.task
-    subtask = reference_run_config.data.subtask
-    num_classes = reference_run_config.data.num_classes
-
-    all_logits: List[torch.Tensor] = []
-    all_labels: Optional[torch.Tensor] = None
-
+    runs = []
     for ckpt_path in ckpt_paths:
-        print(f"  Loading {ckpt_path}")
-        model = _load_model(ckpt_path)
-        model.to(device)
+        state = torch.load(ckpt_path, map_location="cpu", mmap=True)
+        run_config = _load_run_config(ckpt_path)
+        finished = state.get("epoch") is None or int(state["epoch"]) + 1 >= run_config.training.epochs
+        if not finished and not config.include_incomplete and config.checkpoint == "last":
+            print(f"  Skipping {ckpt_path}: stopped at epoch {int(state['epoch']) + 1} of {run_config.training.epochs}")
+            continue
+        runs.append((ckpt_path, state, run_config))
+    if not runs:
+        raise FileNotFoundError(f"No checkpoints of finished runs under {config.exp_dir}")
 
+    reference = runs[0][2]
+    task, subtask = reference.data.task, reference.data.subtask
+    metric_names = config.metrics or list(reference.task.metrics)
+
+    per_run: List[dict[str, float]] = []
+    all_probs: List[torch.Tensor] = []
+    all_logits: List[torch.Tensor] = []
+    labels: Optional[torch.Tensor] = None
+    ensemble_ok = config.split == "test"
+    loader = None
+    for ckpt_path, state, run_config in runs:
+        data_config = config.data or run_config.data
+        if config.split == "val" and getattr(data_config, "test_features_file", None) is not None:
+            data_config = data_config.model_copy(update={"test_features_file": None})  # never load test data for val
+        if loader is None or config.data is None:
+            # the same evaluation data for every run when config.data is given: build it once
+            loader = _build_loader(data_config, run_config, ckpt_path, state, config.dataloading, config.split)
+
+        print(f"  Evaluating {ckpt_path} (epoch {state.get('epoch')})")
+        model = _load_model(ckpt_path, state).to(device)
         batch_logits, batch_labels = [], []
-        for x, y in test_loader:
-            batch_logits.append(model(x.to(device)).cpu())
+        for x, y in loader:
+            batch_logits.append(model(_to_device(x, device)).float().cpu())
             batch_labels.append(y)
+        logits, run_labels = torch.cat(batch_logits), torch.cat(batch_labels)
 
-        all_logits.append(torch.cat(batch_logits))
-        if all_labels is None:
-            all_labels = torch.cat(batch_labels)
+        probs = _probabilities(logits, task, subtask)
+        results = _compute_metrics(metric_names, data_config, logits.squeeze(-1) if probs is None else probs, run_labels)
+        per_run.append(results)
+        _print_metrics(f"{config.split} results of {ckpt_path.parent.parent}:", results)
 
-    assert all_labels is not None
+        all_logits.append(logits)
+        if probs is not None:
+            all_probs.append(probs)
+        if labels is None:
+            labels = run_labels
+        elif not torch.equal(labels, run_labels):
+            ensemble_ok = False  # runs were evaluated on different data
 
-    summed = torch.sum(torch.stack(all_logits), dim=0)
+    if len(per_run) > 1:
+        summary = {}
+        for k in per_run[0]:
+            values = [r[k] for r in per_run]
+            mean = sum(values) / len(values)
+            std = math.sqrt(sum((v - mean) ** 2 for v in values) / (len(values) - 1))
+            summary[k] = f"{mean:.4f} ± {std:.4f}"
+        print(f"\nMean ± std over {len(per_run)} runs ({config.split}):")
+        for k, v in summary.items():
+            print(f"  {k}: {v}")
+
+    if not ensemble_ok:
+        return
 
     if task == "Regression":
-        preds = summed.squeeze(-1)
+        preds = torch.stack(all_logits).mean(dim=0).squeeze(-1)
         probs = None
-    elif subtask == "multilabel":
-        probs = torch.stack([logits.sigmoid() for logits in all_logits]).mean(dim=0)
-        preds = (probs > 0.5).long()
+        outputs = preds
     else:
-        probs = torch.stack([logits.softmax(dim=1) for logits in all_logits]).mean(dim=0)
-        preds = torch.argmax(probs, dim=1)
-
-    from torchmetrics import Accuracy, F1Score, MeanAbsoluteError, MeanSquaredError, MetricCollection
-
-    metrics_dict = {}
-    if task == "Regression":
-        if "mse" in config.metrics:
-            metrics_dict["MSE"] = MeanSquaredError()
-        if "mae" in config.metrics:
-            metrics_dict["MAE"] = MeanAbsoluteError()
-    else:
-        metric_task = subtask
-        if "acc" in config.metrics:
-            metrics_dict["Accuracy"] = Accuracy(
-                task=metric_task, num_classes=num_classes, num_labels=num_classes
-            )
-        if "f1" in config.metrics:
-            metrics_dict["F1"] = F1Score(
-                task=metric_task,
-                num_classes=num_classes,
-                num_labels=num_classes,
-                average="macro",
-            )
-
-    collection = MetricCollection(metrics_dict)
-    results = collection(preds, all_labels)
-
-    print("\nTest results:")
-    for k, v in results.items():
-        print(f"  {k}: {v.item():.4f}")
+        probs = torch.stack(all_probs).mean(dim=0)
+        preds = (probs > 0.5).long() if subtask == "multilabel" else torch.argmax(probs, dim=1)
+        outputs = probs
+    if len(runs) > 1:
+        _print_metrics(f"Ensemble of {len(runs)} runs (test):", _compute_metrics(metric_names, config.data or reference.data, outputs, labels))
 
     if config.pred_output is not None:
         config.pred_output.parent.mkdir(parents=True, exist_ok=True)
-        outputs = {"preds": preds, "labels": all_labels}
+        saved = {"preds": preds, "labels": labels, "checkpoints": [str(p) for p, _, _ in runs]}
         if probs is not None:
-            outputs["probs"] = probs
-        case_ids = getattr(test_loader.dataset, "case_ids", None)
+            saved["probs"] = probs
+        case_ids = getattr(loader.dataset, "case_ids", None)
         if case_ids is not None:
-            outputs["case_ids"] = list(case_ids)
-        torch.save(outputs, config.pred_output)
+            saved["case_ids"] = list(case_ids)
+        torch.save(saved, config.pred_output)
         print(f"Predictions saved to {config.pred_output}")
 
 
