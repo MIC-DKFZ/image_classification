@@ -332,6 +332,10 @@ def _build_precomputed_feature_datasets(
         test_dataset = PrecomputedFeaturesDataset(config.test_features_file, **kwargs)
     else:
         test_dataset = val_dataset
+    if config.standardize_features:
+        mean, std = train_dataset.compute_feature_stats()
+        for dataset in {id(d): d for d in (train_dataset, val_dataset, test_dataset)}.values():
+            dataset.standardize(mean, std)
     return train_dataset, val_dataset, test_dataset
 
 

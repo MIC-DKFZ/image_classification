@@ -295,6 +295,10 @@ class PrecomputedFeaturesConfig(BaseDataConfig):
     val_features_file: Path = Field(description="HDF5 file containing validation features and labels.")
     test_features_file: Path | None = Field(default=None, description="Optional HDF5 file containing test features and labels.")
     preload: bool = Field(default=False, description="Load each feature file into memory once instead of reading it from disk for every sample.")
+    standardize_features: bool = Field(
+        default=False,
+        description="Standardize every feature channel with the mean and std over all training instances (also applied to val and test).",
+    )
 
 
 # ---------------------------------------------------------------------------

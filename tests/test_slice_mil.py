@@ -67,6 +67,39 @@ def test_precomputed_bags_preload_matches_disk(tmp_path):
     assert memory[1][0].shape == (5, 4) and memory[1][0].dtype == torch.float32
 
 
+@pytest.mark.parametrize("preload", [False, True])
+@pytest.mark.parametrize("layout", ["variable", "fixed"])
+def test_precomputed_standardization_uses_train_stats(tmp_path, preload, layout):
+    import h5py
+    import numpy as np
+
+    from glovita.datasets.precomputed_features import PrecomputedFeaturesDataset
+
+    rng = np.random.default_rng(0)
+    shape = (12, 4) if layout == "variable" else (3, 4, 4)
+    x = (0.005 + 2e-4 * rng.standard_normal(shape)).astype(np.float32)  # tiny spread, like frozen CNN features
+    path = tmp_path / "bags.h5"
+    with h5py.File(path, "w") as f:
+        f["features"] = x
+        f["labels"] = np.array([0, 1, 1])
+        if layout == "variable":
+            f["bag_ptr"] = np.array([0, 2, 7, 12])
+    train = PrecomputedFeaturesDataset(path, preload=preload)
+    mean, std = train.compute_feature_stats(chunk_rows=3)  # several chunks
+    flat = x.reshape(-1, 4).astype(np.float64)
+    assert np.allclose(mean, flat.mean(0), rtol=1e-6) and np.allclose(std, flat.std(0), rtol=1e-4)
+
+    other = PrecomputedFeaturesDataset(path, preload=not preload)
+    raw = other[1][0]
+    train.standardize(mean, std)
+    other.standardize(mean, std)
+    expected = (raw - torch.from_numpy(mean)) / torch.from_numpy(std)
+    assert torch.allclose(train[1][0], expected, atol=1e-4) and torch.allclose(other[1][0], expected, atol=1e-4)
+    stacked = torch.cat([train[i][0].reshape(-1, 4) for i in range(3)])
+    assert torch.allclose(stacked.mean(0), torch.zeros(4), atol=1e-4)
+    assert torch.allclose(stacked.std(0, unbiased=False), torch.ones(4), atol=1e-3)
+
+
 def test_claim_log_dir_never_shares(tmp_path):
     from glovita.cli.train import claim_log_dir
 

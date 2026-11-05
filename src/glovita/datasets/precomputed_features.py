@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext as _nullcontext
 from pathlib import Path
 
 import h5py
@@ -39,6 +40,7 @@ class PrecomputedFeaturesDataset(Dataset):
         self.label_key = label_key
         self.bag_ptr_key = bag_ptr_key
         self.bag_lengths_key = bag_lengths_key
+        self._mean = self._std = None  # set by standardize() unless applied to the preloaded array
         if not self.file_path.exists():
             raise FileNotFoundError(f"Precomputed feature file not found: {self.file_path}")
 
@@ -92,6 +94,37 @@ class PrecomputedFeaturesDataset(Dataset):
                     f"Unsupported feature shape {tuple(features.shape)} in {self.file_path}."
                 )
 
+    def compute_feature_stats(self, eps: float = 1e-6, chunk_rows: int = 65536) -> tuple[np.ndarray, np.ndarray]:
+        """Per-channel mean and std over all instances, accumulated in float64 over row chunks."""
+        total = np.zeros(self.feature_dim, dtype=np.float64)
+        total_sq = np.zeros(self.feature_dim, dtype=np.float64)
+        count = 0
+        with h5py.File(self.file_path, "r") if self._features is None else _nullcontext() as f:
+            features = self._features if self._features is not None else f[self.feature_key]
+            # chunks along the first axis: instances, or whole fixed-size bags
+            step = max(1, chunk_rows // int(np.prod(self._feature_shape[1:-1], dtype=np.int64)))
+            for start in range(0, self._feature_shape[0], step):
+                chunk = np.asarray(features[start : start + step]).reshape(-1, self.feature_dim).astype(np.float64)
+                total += chunk.sum(0)
+                total_sq += np.square(chunk).sum(0)
+                count += chunk.shape[0]
+        mean = total / count
+        std = np.sqrt(np.maximum(total_sq / count - np.square(mean), 0.0))
+        return mean.astype(np.float32), np.maximum(std, eps).astype(np.float32)
+
+    def standardize(self, mean: np.ndarray, std: np.ndarray) -> None:
+        """Return features as (x - mean) / std from now on (statistics usually come from the training split)."""
+        self._mean = np.asarray(mean, dtype=np.float32)
+        self._std = np.asarray(std, dtype=np.float32)
+        if self._features is not None:
+            self._features = (self._features.astype(np.float32) - self._mean) / self._std
+            self._mean = self._std = None  # already applied to the preloaded array
+
+    def _apply_standardization(self, features: torch.Tensor) -> torch.Tensor:
+        if self._mean is None:
+            return features
+        return (features - torch.from_numpy(self._mean)) / torch.from_numpy(self._std)
+
     def __len__(self) -> int:
         return self._length
 
@@ -111,4 +144,4 @@ class PrecomputedFeaturesDataset(Dataset):
             else:
                 features = torch.from_numpy(features_ds[index]).float()
             label = torch.tensor(self.labels[index], dtype=torch.long)
-        return features, label
+        return self._apply_standardization(features), label
