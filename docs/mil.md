@@ -172,8 +172,9 @@ glovita_train \
   `bag_pool` nor `clam` learns from them without it
 - the right learning rate depends on the feature scale. On PANORAMA (AdamW,
   100 epochs) `bag_pool` needed ~1e-2 on raw nnFoundationViT / Curia-2 features
-  (1e-4 underfits) and ~1e-3 once standardized; `clam` on standardized features
-  overfit from 1e-4 upwards and worked best around 3e-5
+  (1e-4 underfits) and ~1e-3 once standardized; `clam` worked best around 3e-5
+  (1e-5 underfits slightly, from 1e-4 upwards it peaks early and overfits), with or
+  without standardization for Curia-2 and with it for nnFoundation features
 
 ## 3D Bags from Volumes
 
