@@ -158,3 +158,7 @@ glovita_infer \
 ```
 
 `predictions.pt` contains `preds`, `labels`, `probs`, and `case_ids`.
+
+Explain the predictions of a fine-tuned run (which voxels speak for or against a
+class, an exact split over the PRIMUS output tokens, mask agreement, figures) with
+`glovita_explain`, see [explain.md](explain.md#end-to-end-runs).

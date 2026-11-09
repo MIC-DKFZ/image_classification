@@ -20,7 +20,7 @@ Then use the topic-specific docs below.
 - [augmentation/policies.md](augmentation/policies.md): augmentation policy structure, available shared policies, and extension path
 - [precomputed_features.md](precomputed_features.md): HDF5 feature training and extraction
 - [mil.md](mil.md): MIL and CLAM over precomputed bags
-- [mil_explain.md](mil_explain.md): explaining MIL predictions (LRP, faithfulness, mask agreement, figures)
+- [explain.md](explain.md): explaining predictions of MIL and end-to-end models (LRP, faithfulness, mask agreement, figures)
 - [video.md](video.md): video encoders, intermediates, and framewise heads
 - [nnfoundation.md](nnfoundation.md): nnFoundation encoders and the generic 3D dataset
 - [testing/TEST_RUN_README.md](testing/TEST_RUN_README.md): simple smoke-test examples
@@ -40,8 +40,8 @@ If you want to:
   - read [precomputed_features.md](precomputed_features.md)
 - use CLAM / bag-of-features MIL:
   - read [mil.md](mil.md)
-- explain MIL predictions:
-  - read [mil_explain.md](mil_explain.md)
+- explain predictions of trained runs (MIL and end-to-end models):
+  - read [explain.md](explain.md)
 - use video encoders or framewise heads:
   - read [video.md](video.md)
 - fine-tune nnFoundation models on 3D volumes:

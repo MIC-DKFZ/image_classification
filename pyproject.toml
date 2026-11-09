@@ -49,7 +49,7 @@ glovita_extract_features = "glovita.cli.extract_features:main"
 glovita_extract_bags = "glovita.cli.extract_bags:main"
 glovita_extract_slice_bags = "glovita.cli.extract_slice_bags:main"
 glovita_plot_umap = "glovita.cli.plot_umap:main"
-glovita_explain_mil = "glovita.cli.explain_mil:main"
+glovita_explain = "glovita.cli.explain:main"
 
 [tool.setuptools]
 package-dir = { "" = "src" }

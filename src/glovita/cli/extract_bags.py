@@ -145,7 +145,7 @@ def extract(config: ExtractBagsConfig) -> None:
     )
     meta = {
         "patch_size": list(patch_size),
-        "instance_size": list(patch_size),  # instance geometry for glovita_explain_mil (coords are box starts)
+        "instance_size": list(patch_size),  # instance geometry for glovita_explain (coords are box starts)
         "image_axes": "zyx",
         "images_dir": config.images_dir,
         "overlap": config.overlap,

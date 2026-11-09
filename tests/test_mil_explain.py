@@ -225,6 +225,24 @@ def test_figure_rows_skip_a_negligible_sign():
     assert [label.split(" (")[0] for label, _ in rows] == ["strongest evidence for", "strongest evidence against"]
 
 
+def test_unsigned_figure_is_labelled_by_its_name(tmp_path, monkeypatch):
+    import matplotlib.figure
+
+    from glovita.explain.plotting import CaseFigure, plot_case
+
+    texts = []
+    def collect(fig, *args, **kwargs):
+        for ax in fig.axes:
+            texts.extend([ax.get_title(loc="left"), ax.get_title(), ax.get_ylabel()])
+            texts.extend(t.get_text() for t in (ax.get_legend().get_texts() if ax.get_legend() else ()))
+
+    monkeypatch.setattr(matplotlib.figure.Figure, "savefig", collect)
+    boxes = InstanceBoxes(np.array([[0, 0, 0], [4, 0, 0]]), np.array([[4, 8, 8], [4, 8, 8]]))
+    plot_case(CaseFigure("c", "t", (8, 8, 8), boxes, np.array([0.2, 0.8]), signed=False, value_name="attention"), tmp_path / "f.png")
+    joined = " | ".join(texts)
+    assert "highest attention" in joined and "attention per voxel" in joined and "evidence" not in joined
+
+
 # ---------------------------------------------------------------------------
 # end to end: a tiny 3D dataset, a CLAM run and a stand-in token encoder
 
@@ -304,23 +322,25 @@ def _write_run(run_dir, bags):
 
 
 def test_explain_mil_end_to_end(tmp_path, monkeypatch):
-    from glovita.cli.explain_mil import ExplainMilConfig, main
+    from glovita.cli.explain import ExplainConfig, main
 
     case_ids = [f"case{i}" for i in range(4)]
     bags = _write_dataset(tmp_path / "data", case_ids)
     _write_run(tmp_path / "runs" / "0", bags)
     monkeypatch.setattr(VolumePatchTokens, "from_attrs", classmethod(lambda cls, *args, **kwargs: _StandInTokens()))
 
-    config = ExplainMilConfig(
+    config = ExplainConfig(
         exp_dir=tmp_path / "runs",
         output_dir=tmp_path / "out",
         path_map=[f"/cluster/root={tmp_path / 'data'}"],
+        target_labels=[1],
         context_labels=[2],
         group_by=["missing_column"],
         num_figures=2,
         token_relevance=True,
         token_top_k=1,
         ig_steps=8,
+        faithfulness=True,
         faithfulness_steps=5,
     )
     main(config)
@@ -348,13 +368,53 @@ def test_explain_mil_end_to_end(tmp_path, monkeypatch):
 
 
 def test_explain_mil_without_masks_or_images(tmp_path):
-    from glovita.cli.explain_mil import ExplainMilConfig, main
+    from glovita.cli.explain import ExplainConfig, main
 
     bags = _write_dataset(tmp_path / "data", ["a", "b"])
     _write_run(tmp_path / "run", bags)
-    main(ExplainMilConfig(exp_dir=tmp_path / "run", output_dir=tmp_path / "out", num_figures=2, methods=["lrp", "attention"], faithfulness_steps=4))
+    main(ExplainConfig(exp_dir=tmp_path / "run", output_dir=tmp_path / "out", num_figures=2, methods=["lrp", "attention"], faithfulness=True, faithfulness_steps=4))
     out = tmp_path / "out" / "run"
     with (out / "per_case.csv").open() as f:
         rows = list(csv.DictReader(f))
     assert len(rows) == 2 and "lrp_target_share" not in rows[0]  # data root not mapped: no masks, no images
     assert len(list((out / "figures").glob("*.png"))) == 2  # relevance drawn without the image
+
+
+class _FeatureEncoder(torch.nn.Module):
+    """The stand-in token encoder as a module whose feature is the token mean (as glovita_extract_bags stores it)."""
+
+    def __init__(self):
+        super().__init__()
+        tokens = _TokenEncoder()
+        self.register_buffer("weight", tokens.weight)
+        self.register_buffer("bias", tokens.bias)
+
+    def forward_features(self, x):
+        pooled = torch.nn.functional.avg_pool3d(x, 4)
+        grid = torch.tanh(pooled * self.weight.view(1, -1, 1, 1, 1) + self.bias.view(1, -1, 1, 1, 1))
+        return grid.flatten(2).mean(dim=2)
+
+
+def test_explain_mil_input_relevance(tmp_path, monkeypatch):
+    import glovita.explain.instance_input as instance_input
+    from glovita.cli.explain import ExplainConfig, main
+
+    case_ids = [f"case{i}" for i in range(4)]
+    bags = _write_dataset(tmp_path / "data", case_ids)
+    _write_run(tmp_path / "runs" / "0", bags)
+    monkeypatch.setattr(instance_input, "build_instance_inputs", lambda *args, **kwargs: instance_input.PatchInputs(_FeatureEncoder(), (8, 8, 8)))
+    main(ExplainConfig(
+        exp_dir=tmp_path / "runs", output_dir=tmp_path / "out", path_map=[f"/cluster/root={tmp_path / 'data'}"], device="cpu",
+        target_labels=[1], context_labels=[2], num_figures=2, input_relevance=True, input_block=4, methods=["lrp"],
+    ))
+    out = tmp_path / "out" / "0"
+    with (out / "per_case.csv").open() as f:
+        rows = {r["case_id"]: r for r in csv.DictReader(f)}
+    inputs = sorted(p.stem.removesuffix("_input") for p in (out / "figures").glob("*_input.png"))
+    assert len(inputs) == 2
+    for case in inputs:
+        assert float(rows[case]["input_feature_cosine_min"]) > 0.99  # the adapter reproduces the stored features
+        assert rows[case]["input_context_share"] != ""
+        with np.load(out / "relevance" / f"{case}.npz") as saved:
+            assert saved["input_relevance"].shape == (6, 6, 6) and tuple(saved["input_block"]) == (4, 4, 4)
+            assert saved["input_assigned"].shape == (27,)

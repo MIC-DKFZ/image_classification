@@ -53,6 +53,8 @@ The files new users will touch most often are:
 - `glovita_train`: installed training command
 - `glovita_infer`: installed checkpoint-based evaluation command
 - `glovita_extract_features`: installed feature extraction command
+- `glovita_extract_bags`, `glovita_extract_slice_bags`: installed MIL bag extraction commands (3D patches, 2D slices)
+- `glovita_explain`: installed explanation command for trained runs (MIL and end-to-end; see [docs/explain.md](docs/explain.md))
 - `glovita_plot_umap`: installed embedding-plotting command
 - [src/glovita/configs](src/glovita/configs): all typed user-facing config blocks
 - [src/glovita/datasets/factory.py](src/glovita/datasets/factory.py): dataset and dataloader assembly
@@ -67,6 +69,7 @@ src/glovita/
 ├── augmentation/
 ├── configs/
 ├── datasets/
+├── explain/
 ├── logging/
 ├── metrics/
 ├── models/

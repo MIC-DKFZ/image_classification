@@ -1,4 +1,4 @@
-"""Explain the predictions of trained MIL runs (CLAM, bag_pool) on their bags of precomputed features.
+"""`glovita_explain` for MIL runs (CLAM, bag_pool) on their bags of precomputed features.
 
 For every case of the chosen split: signed instance relevances (xMIL-LRP and other methods, see
 glovita.explain.relevance), their faithfulness (instance dropping, needs no labels or masks), and
@@ -12,130 +12,46 @@ finer resolution at the encoder's training patch size.
     output_dir/<run>/relevance/<case>.npz    per-instance relevances and boxes (+ token relevances)
     output_dir/<run>/figures/<case>.png
     output_dir/summary.json                  the summaries of all runs
+
+The command and its options are in glovita.cli.explain; runs on images go to glovita.explain.model_run.
 """
 
 from __future__ import annotations
 
-import csv
-import json
 import math
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING
 
 import h5py
 import numpy as np
 import torch
-from pydantic import BaseModel, Field
 from tqdm import tqdm
 
-from glovita.configs.cli import parse_cli
 from glovita.explain.geometry import BagGeometry, InstanceBoxes, bag_attr
-from glovita.explain.metrics import region_metrics, summarize
+from glovita.explain.metrics import region_metrics
 from glovita.explain.readers import build_reader
 from glovita.explain.relevance import METHODS, SIGNED_METHODS, explain_bag, faithfulness, target_vector, token_relevance
+from glovita.explain.report import figure_selection, print_summary, read_case_table, summaries, write_run_outputs
+from glovita.explain.report import region as mask_region
+from glovita.explain.rules import autocast_dtype, efficient_attention
 from glovita.explain.tokens import token_box_starts
 
-Method = Literal["lrp", "single", "ig", "attention", "instance"]
+if TYPE_CHECKING:
+    from glovita.cli.explain import ExplainConfig
 
-
-class ExplainMilConfig(BaseModel):
-    """Instance-level explanations of trained MIL runs on precomputed bags."""
-
-    exp_dir: Path = Field(description="Run directory, or any parent of run directories; checkpoints are searched recursively.")
-    output_dir: Path = Field(description="Directory for the per-case tables, relevances, figures and summaries.")
-    checkpoint: Literal["last", "best"] = Field(default="last", description="Which checkpoint to explain: last.pt or best.pt.")
-    fold: str | None = Field(default=None, description="Only explain run directories with this fold name.")
-    split: Literal["train", "val", "test"] = Field(default="val", description="Bag file of each run's config to explain.")
-    bags_file: Path | None = Field(default=None, description="Explain this bag file instead of the split file of each run.")
-    case_ids: list[str] | None = Field(default=None, description="Only explain these cases.")
-    max_cases: int | None = Field(default=None, ge=1, description="Only explain the first n cases (for quick tests).")
-    path_map: list[str] = Field(
-        default_factory=list,
-        description="Path prefix replacements OLD=NEW for paths stored in run configs and bag files (e.g. cluster -> local mount).",
-    )
-
-    methods: list[Method] = Field(default_factory=lambda: list(METHODS), description="Explanation methods (unsupported ones are skipped).")
-    target_class: int | None = Field(
-        default=None, description="Class to explain. None: class 1 for binary tasks (evidence for/against it), else the predicted class."
-    )
-    contrast: Literal["rest", "none"] = Field(
-        default="rest", description="Explain the class logit minus the mean of the other logits (rest) or the class logit alone (none)."
-    )
-    ig_steps: int = Field(default=64, ge=1, description="Integration steps of integrated gradients.")
-    faithfulness: bool = Field(default=True, description="Measure faithfulness for the predicted class by instance dropping (MoRF/LeRF, SRG).")
-    faithfulness_steps: int = Field(default=20, ge=2, description="Number of drop fractions per curve.")
-
-    data_root_dir: Path | None = Field(default=None, description="Root with the images and masks. None: the data_root_dir stored in the bag file.")
-    images_dir: str | None = Field(default=None, description="Image folder inside the root. None: the bag file's images_dir, else 'images'.")
-    image_format: Literal["auto", "blosc2"] = Field(default="auto", description="Image and mask file format (see glovita.explain.readers).")
-    use_images: bool = Field(default=True, description="Draw the relevance on the case images (if found).")
-    masks_dir: str = Field(default="masks", description="Mask folder inside the root (label maps on the image grid). Missing masks are fine.")
-    use_masks: bool = Field(default=True, description="Compare the relevances with the masks (if found).")
-    target_labels: list[int] = Field(default_factory=lambda: [1], description="Mask labels of the target region (e.g. the lesion).")
-    context_labels: list[int] = Field(default_factory=list, description="Mask labels of a context region (e.g. the organ); empty = none.")
-    case_table: Path | None = Field(default=None, description="CSV with a case_id column for group summaries. None: <root>/cases.csv if it exists.")
-    group_by: list[str] = Field(default_factory=list, description="case_table columns to summarise by (e.g. scanner).")
-
-    num_figures: int = Field(default=12, ge=0, description="Figures for the most confident cases of every label/prediction combination.")
-    figure_cases: list[str] | None = Field(default=None, description="Draw figures for exactly these cases instead.")
-    figure_method: Method = Field(default="lrp", description="Relevance drawn in the figures.")
-    first_axis_up: bool = Field(default=True, description="Draw the first image axis upwards in views that contain it (z = superior in LPS).")
-
-    token_relevance: bool = Field(default=False, description="Split the relevance of the top instances over the encoder tokens (3D patch bags, needs a GPU).")
-    token_cases: Literal["figures", "all"] = Field(default="figures", description="Cases that get token relevances.")
-    token_top_k: int | None = Field(
-        default=None,
-        ge=1,
-        description="Split only the k most positive and k most negative instances into tokens. None: all instances, so every part of the figure has token resolution.",
-    )
-    token_batch_size: int = Field(default=2, ge=1, description="Patches per encoder forward pass.")
-    device: str | None = Field(default=None, description="Device for the token encoder. None: cuda if available.")
-
-
-def _path_mapper(pairs: list[str]):
-    mapping = [tuple(p.split("=", 1)) for p in pairs]
-
-    def map_path(path) -> Path:
-        text = str(path)
-        for old, new in mapping:
-            if text.startswith(old):
-                return Path(new + text[len(old):])
-        return Path(text)
-
-    return map_path
-
-
-def _read_case_table(path: Path | None) -> dict[str, dict]:
-    if path is None or not path.exists():
-        return {}
-    with path.open(newline="") as f:
-        return {row["case_id"]: row for row in csv.DictReader(f)}
-
-
-def _figure_selection(rows: list[dict], n: int) -> list[str]:
-    """Most confident cases of every (label, prediction) cell, taken round-robin."""
-    cells: dict[tuple, list[dict]] = {}
-    for row in rows:
-        cells.setdefault((row["label"], row["prediction"]), []).append(row)
-    queues = [sorted(c, key=lambda r: -r["prob_predicted"]) for _, c in sorted(cells.items())]
-    selected: list[str] = []
-    while len(selected) < n and any(queues):
-        for queue in queues:
-            if queue and len(selected) < n:
-                selected.append(queue.pop(0)["case_id"])
-    return selected
+MIL_DEFAULTS = {"ig_steps": 64, "faithfulness_steps": 20}
 
 
 class _Run:
     """One trained run with its head, bag file and image/mask access."""
 
-    def __init__(self, ckpt_path: Path, config: ExplainMilConfig, map_path):
+    def __init__(self, ckpt_path: Path, config: ExplainConfig, map_path):
         from glovita.cli.infer import _load_model, _load_run_config
 
         self.run_config = _load_run_config(ckpt_path)
         data = self.run_config.data
         if data.dataset != "precomputed_features":
-            raise ValueError(f"{ckpt_path}: explain_mil needs runs trained on precomputed_features bags, not {data.dataset!r}.")
+            raise ValueError(f"{ckpt_path}: MIL explanations need runs trained on precomputed_features bags, not {data.dataset!r}.")
         state = torch.load(ckpt_path, map_location="cpu", mmap=True)
         self.head = _load_model(ckpt_path, state).head.eval()
         self.num_classes = int(data.num_classes)
@@ -156,7 +72,7 @@ class _Run:
             self.labels = f["labels"][:].astype(np.int64)
             self.bag_ptr = f["bag_ptr"][:] if "bag_ptr" in f else None
             if self.bag_ptr is None:
-                raise ValueError(f"{self.bags_file}: explain_mil needs variable-size bags (bag_ptr).")
+                raise ValueError(f"{self.bags_file}: MIL explanations need variable-size bags (bag_ptr).")
             self.case_ids = [c.decode() if isinstance(c, bytes) else str(c) for c in f["case_ids"][:]] if "case_ids" in f else [
                 str(i) for i in range(len(self.labels))
             ]
@@ -168,7 +84,7 @@ class _Run:
         self.root = root
         self.image_reader = build_reader(root / images_dir, config.image_format) if root is not None and config.use_images else None
         self.mask_reader = build_reader(root / config.masks_dir, config.image_format) if root is not None and config.use_masks else None
-        self.case_table = _read_case_table(config.case_table or (root / "cases.csv" if root is not None else None))
+        self.case_table = read_case_table(config.case_table or (root / "cases.csv" if root is not None else None))
 
     def bag(self, index: int) -> tuple[torch.Tensor, np.ndarray | None]:
         start, stop = int(self.bag_ptr[index]), int(self.bag_ptr[index + 1])
@@ -179,7 +95,7 @@ class _Run:
             features = (features - self.standardize[0]) / self.standardize[1]
         return features, coords
 
-    def target(self, prediction: int, config: ExplainMilConfig) -> tuple[int, torch.Tensor]:
+    def target(self, prediction: int, config: ExplainConfig) -> tuple[int, torch.Tensor]:
         if config.target_class is not None:
             target_class = config.target_class
         else:
@@ -193,7 +109,7 @@ class _Run:
         return boxes_extent
 
 
-def _explain_case(run: _Run, index: int, config: ExplainMilConfig) -> tuple[dict, dict]:
+def _explain_case(run: _Run, index: int, config: ExplainConfig) -> tuple[dict, dict]:
     """Relevances and metrics of one case; returns the table row and the arrays to save."""
     case_id = run.case_ids[index]
     features, coords = run.bag(index)
@@ -235,7 +151,7 @@ def _explain_case(run: _Run, index: int, config: ExplainMilConfig) -> tuple[dict
         mask = run.mask_reader.read(case_id) if run.mask_reader is not None and run.mask_reader.exists(case_id) else None
         if mask is not None:
             for name, labels in (("target", config.target_labels), ("context", config.context_labels)):
-                region = np.isin(mask, labels) if labels else None
+                region = mask_region(mask, labels)
                 if region is None or not region.any():
                     continue
                 inside = boxes.count_inside(region) > 0
@@ -244,7 +160,7 @@ def _explain_case(run: _Run, index: int, config: ExplainMilConfig) -> tuple[dict
     return row, arrays
 
 
-def _token_pass(run: _Run, index: int, config: ExplainMilConfig, row: dict, arrays: dict, tokens) -> tuple[InstanceBoxes, np.ndarray]:
+def _token_pass(run: _Run, index: int, config: ExplainConfig, row: dict, arrays: dict, tokens) -> tuple[InstanceBoxes, np.ndarray]:
     """Split the LRP relevance of the top instances of one case over their encoder tokens (adds to row/arrays).
 
     Returns the token boxes and relevances for the figure.
@@ -289,13 +205,80 @@ def _token_pass(run: _Run, index: int, config: ExplainMilConfig, row: dict, arra
     if run.mask_reader is not None and run.mask_reader.exists(case_id):
         mask = run.mask_reader.read(case_id)
         for name, labels in (("target", config.target_labels), ("context", config.context_labels)):
-            region = np.isin(mask, labels) if labels else None
+            region = mask_region(mask, labels)
             if region is not None and region.any():
                 row.update(region_metrics(token_values, token_boxes.count_inside(region) > 0, True, f"token_{name}_"))
     return token_boxes, token_values
 
 
-def _figure(run: _Run, index: int, config: ExplainMilConfig, row: dict, arrays: dict, path: Path, token_data=None) -> None:
+def _input_pass(run: _Run, index: int, config: ExplainConfig, row: dict, arrays: dict, inputs, device: torch.device) -> tuple:
+    """Carry the LRP relevance of every instance of one case through the encoder onto the image (adds to row/arrays).
+
+    Returns the block sums of the case map and the block shape, for the figure.
+    """
+    import copy
+
+    from glovita.explain.instance_input import case_input_relevance
+    from glovita.explain.model_run import block_any, block_sums
+
+    case_id = run.case_ids[index]
+    features, coords = run.bag(index)
+    _, target = run.target(row["prediction"], config)
+    explained = run.head.explain_instances(features, target)
+    lrp = explained["lrp"].numpy()
+    stored = features if run.standardize is None else features * run.standardize[1] + run.standardize[0]
+    head = copy.deepcopy(run.head).to(device).eval()
+    result = case_input_relevance(
+        head, inputs, case_id, run.image_reader.read(case_id), arrays["box_start"], coords, explained["lrp_scale"], stored,
+        run.standardize, np.arange(len(lrp)), device, autocast_dtype(config.precision, device), config.token_batch_size,
+        config.grad_checkpointing,
+    )
+    block = tuple(min(config.input_block, int(s)) for s in arrays["box_size"].min(axis=0))
+    blocks = block_sums(result["map"], block)
+    arrays.update(input_relevance=blocks.astype(np.float32), input_block=np.array(block), input_assigned=result["assigned"])
+    fractions = np.array([a / r if r != 0 else math.nan for a, r in zip(result["assigned"], lrp)])
+    row["input_assigned_fraction"] = float(result["assigned"].sum() / lrp.sum()) if lrp.sum() != 0 else math.nan
+    row["input_assigned_fraction_median"] = float(np.nanmedian(fractions)) if np.isfinite(fractions).any() else math.nan
+    row["input_feature_cosine_min"] = float(result["cosines"].min())
+    row["input_outside_share"] = float(abs(result["outside"]) / max(np.abs(result["assigned"]).sum(), 1e-30))
+    if run.mask_reader is not None and run.mask_reader.exists(case_id):
+        mask = run.mask_reader.read(case_id)
+        for name, labels in (("target", config.target_labels), ("context", config.context_labels)):
+            region = mask_region(mask, labels)
+            if region is None or not region.any():
+                continue
+            row.update(region_metrics(blocks.ravel(), block_any(region, block).ravel(), True, f"input_{name}_"))
+            positive = np.clip(result["map"], 0, None)
+            row[f"input_{name}_voxel_chance"] = float(region.mean())
+            row[f"input_{name}_voxel_share"] = float(positive[region].sum() / positive.sum()) if positive.sum() > 0 else math.nan
+    return blocks, block, result["map"].shape
+
+
+def _input_figure(run: _Run, config: ExplainConfig, row: dict, input_data: tuple, path: Path) -> None:
+    from glovita.explain.model_run import spread_blocks
+    from glovita.explain.plotting import VolumeFigure, plot_volume
+
+    blocks, block, shape = input_data
+    case_id = row["case_id"]
+    mask = run.mask_reader.read(case_id) if run.mask_reader is not None and run.mask_reader.exists(case_id) else None
+    size = "x".join(str(b) for b in block)
+    figure = VolumeFigure(
+        case_id=case_id,
+        title=(
+            f"{case_id}  label {row['label']}  predicted {row['prediction']} (p = {row['prob_predicted']:.2f})  "
+            f"lrp on the image (summed per {size} block) for class {row['target_class']}: score {row['score']:.2f}"
+        ),
+        relevance=spread_blocks(blocks, block, shape),
+        image=run.image_reader.read(case_id) if config.use_images else None,
+        target_mask=mask_region(mask, config.target_labels) if mask is not None else None,
+        context_mask=mask_region(mask, config.context_labels) if mask is not None else None,
+        axes_names=run.geometry.image_axes,
+        first_axis_up=config.first_axis_up,
+    )
+    plot_volume(figure, path)
+
+
+def _figure(run: _Run, index: int, config: ExplainConfig, row: dict, arrays: dict, path: Path, token_data=None) -> None:
     from glovita.explain.plotting import CaseFigure, plot_case
 
     case_id = run.case_ids[index]
@@ -310,7 +293,11 @@ def _figure(run: _Run, index: int, config: ExplainMilConfig, row: dict, arrays: 
         case_id=case_id,
         title=(
             f"{case_id}  label {row['label']}  predicted {row['prediction']} (p = {row['prob_predicted']:.2f})  "
-            f"{method} for class {row['target_class']}: score {row['score']:.2f}"
+            + (
+                f"{method} for class {row['target_class']}: score {row['score']:.2f}"
+                if method in SIGNED_METHODS
+                else f"{method} (not class-specific; score for class {row['target_class']}: {row['score']:.2f})"
+            )
         ),
         shape=tuple(shape),
         boxes=boxes,
@@ -318,47 +305,25 @@ def _figure(run: _Run, index: int, config: ExplainMilConfig, row: dict, arrays: 
         axes_names=run.geometry.image_axes,
         stack_axis=run.geometry.stack_axis,
         image_reader=run.image_reader if run.image_reader is not None and run.image_reader.exists(case_id) else None,
-        target_mask=np.isin(mask, config.target_labels) if mask is not None and config.target_labels else None,
-        context_mask=np.isin(mask, config.context_labels) if mask is not None and config.context_labels else None,
+        target_mask=mask_region(mask, config.target_labels) if mask is not None else None,
+        context_mask=mask_region(mask, config.context_labels) if mask is not None else None,
         token_boxes=token_data[0] if use_tokens else None,
         token_relevance=token_data[1] if use_tokens else None,
         token_instances=arrays.get("token_instances") if use_tokens else None,
         first_axis_up=config.first_axis_up,
+        signed=method in SIGNED_METHODS,
+        value_name=method,
     )
     plot_case(figure, path)
 
 
-def _summaries(rows: list[dict], group_by: list[str]) -> dict:
-    keys = sorted({k for r in rows for k, v in r.items() if isinstance(v, (int, float)) and k not in ("label", "prediction", "target_class")})
-    summary = {"all": summarize(rows, keys), "correct": summarize([r for r in rows if r["correct"]], keys)}
-    for label in sorted({r["label"] for r in rows}):
-        summary[f"label={label}"] = summarize([r for r in rows if r["label"] == label], keys)
-    for column in group_by:
-        for value in sorted({str(r[column]) for r in rows}):
-            summary[f"{column}={value}"] = summarize([r for r in rows if str(r[column]) == value], keys)
-    return summary
-
-
-def _print_summary(name: str, summary: dict, methods: list[str]) -> None:
-    def mean(group: str, key: str) -> str:
-        value = summary.get(group, {}).get(key, {}).get("mean")
-        return f"{value:8.3f}" if value is not None else f"{'-':>8s}"
-
-    print(f"\n{name}: faithfulness on correct cases, region agreement on cases with a target region")
-    print(f"{'method':10s} {'SRG':>8s} {'tgt chance':>10s} {'tgt share':>9s} {'tgt AUROC':>9s} {'tgt top1':>8s}")
-    for method in [*methods, "random"]:
-        print(
-            f"{method:10s} {mean('correct', f'{method}_srg')} {mean('all', f'{method}_target_chance'):>10s} "
-            f"{mean('all', f'{method}_target_share'):>9s} {mean('all', f'{method}_target_auroc'):>9s} {mean('all', f'{method}_target_top1')}"
-        )
-    if "token_target_share" in summary.get("all", {}):
-        print(
-            f"{'tokens':10s} {'':8s} {mean('all', 'token_target_chance'):>10s} {mean('all', 'token_target_share'):>9s} "
-            f"{mean('all', 'token_target_auroc'):>9s} {mean('all', 'token_target_top1')}"
-        )
-
-
-def explain_run(ckpt_path: Path, config: ExplainMilConfig, map_path) -> dict:
+def explain_run(ckpt_path: Path, config: ExplainConfig, map_path) -> dict:
+    config = config.model_copy(
+        update={
+            "methods": [m for m in (config.methods or METHODS) if m in METHODS],
+            **{k: getattr(config, k) or v for k, v in MIL_DEFAULTS.items()},
+        }
+    )
     run = _Run(ckpt_path, config, map_path)
     run_dir = ckpt_path.parent.parent
     name = str(run_dir.relative_to(config.exp_dir)) if run_dir != config.exp_dir else run_dir.name
@@ -374,7 +339,7 @@ def explain_run(ckpt_path: Path, config: ExplainMilConfig, map_path) -> dict:
 
     indices = [i for i, c in enumerate(run.case_ids) if config.case_ids is None or c in set(config.case_ids)]
     indices = indices[: config.max_cases] if config.max_cases else indices
-    methods = [m for m in config.methods if m in METHODS]
+    methods = config.methods
     rows, case_arrays = [], {}
     for index in tqdm(indices, desc="cases"):
         row, arrays = _explain_case(run, index, config)
@@ -383,15 +348,25 @@ def explain_run(ckpt_path: Path, config: ExplainMilConfig, map_path) -> dict:
         np.savez_compressed(out_dir / "relevance" / f"{row['case_id']}.npz", **arrays)
 
     draw = run.geometry is not None and run.geometry.ndim == 3
-    figure_ids = set(config.figure_cases or _figure_selection(rows, config.num_figures)) if draw else set()
-    token_ids = set()
-    if config.token_relevance and draw:
-        token_ids = {r["case_id"] for r in rows} if config.token_cases == "all" else figure_ids
-    tokens = None
+    figure_ids = set(config.figure_cases or figure_selection(rows, config.num_figures)) if draw else set()
+    device = torch.device(config.device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    sub_ids = {r["case_id"] for r in rows} if config.token_cases == "all" else figure_ids
+    token_ids = set(sub_ids) if config.token_relevance and draw else set()
+    input_ids = set(sub_ids) if config.input_relevance and draw else set()
+    tokens = inputs = None
+    if input_ids:
+        from glovita.explain.instance_input import build_instance_inputs
+
+        try:
+            if run.image_reader is None or not hasattr(run.head, "explain_instances"):
+                raise ValueError("input relevance needs the case images and a head with LRP support (clam, bag_pool)")
+            inputs = build_instance_inputs(run.attrs, map_path, device, run.root)
+        except (ValueError, OSError) as error:
+            print(f"  no input relevance: {error}")
+            input_ids = set()
     if token_ids:
         from glovita.explain.tokens import VolumePatchTokens
 
-        device = torch.device(config.device or ("cuda" if torch.cuda.is_available() else "cpu"))
         try:
             if run.image_reader is None or not hasattr(run.head, "explain_instances"):
                 raise ValueError("token relevance needs the case images and a head with LRP support (clam, bag_pool)")
@@ -401,42 +376,24 @@ def explain_run(ckpt_path: Path, config: ExplainMilConfig, map_path) -> dict:
             token_ids = set()
 
     by_id = {r["case_id"]: (i, r) for i, r in zip(indices, rows)}
-    for case_id in tqdm(sorted(figure_ids | token_ids), desc="tokens and figures"):
-        if case_id not in by_id:
-            continue
-        index, row = by_id[case_id]
-        arrays = case_arrays[index]
-        with_tokens = case_id in token_ids and run.image_reader.exists(case_id)
-        token_data = _token_pass(run, index, config, row, arrays, tokens) if with_tokens else None
-        if token_data is not None:
-            np.savez_compressed(out_dir / "relevance" / f"{case_id}.npz", **arrays)
-        if case_id in figure_ids:
-            _figure(run, index, config, row, arrays, out_dir / "figures" / f"{case_id}.png", token_data)
+    with efficient_attention():
+        for case_id in tqdm(sorted(figure_ids | token_ids | input_ids), desc="tokens, input relevance and figures"):
+            if case_id not in by_id:
+                continue
+            index, row = by_id[case_id]
+            arrays = case_arrays[index]
+            with_tokens = case_id in token_ids and run.image_reader.exists(case_id)
+            token_data = _token_pass(run, index, config, row, arrays, tokens) if with_tokens else None
+            with_input = case_id in input_ids and run.image_reader.exists(case_id)
+            input_data = _input_pass(run, index, config, row, arrays, inputs, device) if with_input else None
+            if token_data is not None or input_data is not None:
+                np.savez_compressed(out_dir / "relevance" / f"{case_id}.npz", **arrays)
+            if case_id in figure_ids:
+                _figure(run, index, config, row, arrays, out_dir / "figures" / f"{case_id}.png", token_data)
+                if input_data is not None:
+                    _input_figure(run, config, row, input_data, out_dir / "figures" / f"{case_id}_input.png")
 
-    columns = list(dict.fromkeys(k for r in rows for k in r))
-    with (out_dir / "per_case.csv").open("w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=columns)
-        writer.writeheader()
-        writer.writerows(rows)
-    summary = _summaries(rows, config.group_by)
-    (out_dir / "summary.json").write_text(json.dumps(summary, indent=1))
-    _print_summary(name, summary, methods)
+    summary = summaries(rows, config.group_by)
+    write_run_outputs(out_dir, rows, summary)
+    print_summary(name, summary, methods)
     return summary
-
-
-def main(config: ExplainMilConfig | None = None) -> None:
-    from glovita.cli.infer import _collect_checkpoints
-
-    if config is None:
-        config = parse_cli(ExplainMilConfig)
-    map_path = _path_mapper(config.path_map)
-    summaries = {}
-    for ckpt_path in _collect_checkpoints(config.exp_dir, config.fold, config.checkpoint):
-        run_dir = ckpt_path.parent.parent
-        summaries[str(run_dir)] = explain_run(ckpt_path, config, map_path)
-    config.output_dir.mkdir(parents=True, exist_ok=True)
-    (config.output_dir / "summary.json").write_text(json.dumps(summaries, indent=1))
-
-
-if __name__ == "__main__":
-    main()
