@@ -28,6 +28,11 @@ dependencies = [
   "pillow>=9.3.0",
   "madgrad>=1.2",
   "h5py>=3.8.0",
+  "pandas>=1.5.0",
+  "scipy>=1.9.0",
+  "tqdm>=4.64.0",
+  "opencv-python-headless>=4.7.0",
+  "tifffile>=2023.1.23",
   "matplotlib>=3.6.2",
   "umap-learn>=0.5.6",
   "blosc2>=2.7.0",
@@ -35,12 +40,16 @@ dependencies = [
   "rich>=12.6.0",
   "dynamic-network-architectures @ git+https://github.com/MIC-DKFZ/dynamic-network-architectures.git",
   "batchgeneratorsv2 @ git+https://github.com/MIC-DKFZ/batchgeneratorsv2.git",
-  "acvl-utils @ git+https://github.com/MIC-DKFZ/acvl_utils.git",
 ]
 
 [project.optional-dependencies]
 wandb = ["wandb>=0.15.8"]
 mlflow = ["mlflow>=2.14.0"]
+# glovita_explain readers: NIfTI masks/images; whole-slide images additionally need openslide-python
+# (with the OpenSlide library) or tiffslide, else tifffile reads whole pyramid levels
+explain = ["nibabel>=5.0.0", "tifffile>=2023.1.23"]
+# dataset preprocessing scripts (glovita.datasets.preprocessing_scripts)
+preprocessing = ["SimpleITK>=2.2.0", "psutil>=5.9.0", "nnunetv2>=2.5"]
 
 [project.scripts]
 glovita_train = "glovita.cli.train:main"

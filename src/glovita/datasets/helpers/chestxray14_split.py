@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """
-Create splits.json for ChestXray14 dataset.
+Create splits.json and labels.json for the ChestXray14 dataset.
 
-ChestXray14 has multi-label annotations but we'll use the primary/dominant finding
-for single-label classification. We'll apply patient-level splitting to avoid leakage.
+Labels are multi-hot lists over the 14 findings in
+``glovita.datasets.chestxray14.FINDINGS`` (alphabetical); "No Finding" is all zeros.
+Splits are patient-level (no patient in two splits), stratified by each patient's
+most frequent finding combination where possible.
 """
 
 import argparse
@@ -12,7 +14,9 @@ import os
 from pathlib import Path
 import numpy as np
 import pandas as pd
-from sklearn.model_selection import StratifiedShuffleSplit
+from sklearn.model_selection import ShuffleSplit, StratifiedShuffleSplit
+
+from glovita.datasets.chestxray14 import FINDINGS
 
 
 def extract_patient_id(image_name: str) -> str:
@@ -20,16 +24,32 @@ def extract_patient_id(image_name: str) -> str:
     return image_name.split("_")[0]
 
 
-def parse_finding_labels(finding_str: str) -> str:
+def parse_finding_labels(finding_str: str) -> list[int]:
     """
-    Parse finding labels and return primary finding.
+    Multi-hot vector over FINDINGS from an NIH "Finding Labels" string.
     Multi-label format: "Cardiomegaly|Emphysema"
     Single finding: "Cardiomegaly"
-    No finding: "No Finding"
+    No finding: "No Finding" -> all zeros
     """
-    findings = [f.strip() for f in finding_str.split("|")]
-    # Return first finding (or "No Finding")
-    return findings[0] if findings else "No Finding"
+    findings = {f.strip() for f in str(finding_str).split("|") if f.strip()}
+    findings.discard("No Finding")
+    unknown = findings - set(FINDINGS)
+    if unknown:
+        raise ValueError(f"Unknown findings {sorted(unknown)} in {finding_str!r}; expected {FINDINGS}.")
+    return [int(name in findings) for name in FINDINGS]
+
+
+def _stratified_or_grouped_split(frame, test_size, seed, min_stratum=10):
+    """Split a per-patient frame stratified by patient_key (rare keys pooled); random split if that fails."""
+    keys = frame["patient_key"]
+    counts = keys.map(keys.value_counts())
+    y = np.where(counts >= min_stratum, keys.to_numpy(), "rare")
+    try:
+        splitter = StratifiedShuffleSplit(n_splits=1, test_size=test_size, random_state=seed)
+        return next(splitter.split(np.zeros(len(y)), y))
+    except ValueError:
+        splitter = ShuffleSplit(n_splits=1, test_size=test_size, random_state=seed)
+        return next(splitter.split(np.zeros(len(y))))
 
 
 def main():
@@ -55,34 +75,22 @@ def main():
     df = df[["Image Index", "Finding Labels", "Patient ID"]].copy()
     df = df.dropna()
 
-    # Parse primary finding
-    df["Primary Finding"] = df["Finding Labels"].apply(parse_finding_labels)
+    # Multi-hot labels over the 14 findings
+    df["label"] = df["Finding Labels"].apply(parse_finding_labels)
+    class_to_idx = {finding: idx for idx, finding in enumerate(FINDINGS)}
 
-    # Create class mapping
-    unique_findings = sorted(df["Primary Finding"].unique())
-    class_to_idx = {finding: idx for idx, finding in enumerate(unique_findings)}
-    df["label"] = df["Primary Finding"].map(class_to_idx)
+    # Patient-level stratification key: the patient's most frequent finding combination
+    df["label_key"] = df["label"].apply(lambda v: "".join(map(str, v)))
+    patient_df = df.groupby("Patient ID")["label_key"].agg(lambda x: x.mode().iloc[0]).reset_index()
+    patient_df.columns = ["patient_id", "patient_key"]
 
-    # Patient-level aggregation (use most common finding per patient)
-    patient_df = df.groupby("Patient ID").agg({
-        "label": lambda x: x.mode()[0] if len(x.mode()) > 0 else x.iloc[0]
-    }).reset_index()
-    patient_df.columns = ["patient_id", "patient_label"]
-
-    # Stratified patient split
-    y = patient_df["patient_label"].to_numpy()
-
-    sss1 = StratifiedShuffleSplit(n_splits=1, test_size=args.test_frac, random_state=args.seed)
-    trainval_idx, test_idx = next(sss1.split(np.zeros_like(y), y))
-
+    trainval_idx, test_idx = _stratified_or_grouped_split(patient_df, args.test_frac, args.seed)
     trainval_patients = patient_df.iloc[trainval_idx]
     test_patients = patient_df.iloc[test_idx]
 
     # Split train vs val
     val_rel = args.val_frac / (args.train_frac + args.val_frac)
-    y_tv = trainval_patients["patient_label"].to_numpy()
-    sss2 = StratifiedShuffleSplit(n_splits=1, test_size=val_rel, random_state=args.seed + 1)
-    train_idx, val_idx = next(sss2.split(np.zeros_like(y_tv), y_tv))
+    train_idx, val_idx = _stratified_or_grouped_split(trainval_patients, val_rel, args.seed + 1)
 
     train_patients = trainval_patients.iloc[train_idx]
     val_patients = trainval_patients.iloc[val_idx]
@@ -102,7 +110,7 @@ def main():
     test_images = df[df["Patient ID"].isin(test_patient_ids)]["Image Index"].tolist()
 
     # Create labels dict
-    labels_dict = dict(zip(df["Image Index"], df["label"]))
+    labels_dict = {name: [int(v) for v in label] for name, label in zip(df["Image Index"], df["label"])}
 
     # Save splits
     splits_out = {"train": train_images, "val": val_images, "test": test_images}
@@ -126,7 +134,7 @@ def main():
     print(f"train: patients={len(train_patient_ids)}, images={len(train_images)}")
     print(f"val:   patients={len(val_patient_ids)}, images={len(val_images)}")
     print(f"test:  patients={len(test_patient_ids)}, images={len(test_images)}")
-    print(f"Number of classes: {len(class_to_idx)}")
+    print(f"Number of findings (multilabel classes): {len(class_to_idx)}")
 
 
 if __name__ == "__main__":

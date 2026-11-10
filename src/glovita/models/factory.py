@@ -13,7 +13,7 @@ from glovita.models.img_encoder.precomputed import PrecomputedEncoder
 from glovita.models.img_encoder.timm import TimmEncoder
 from glovita.models.img_encoder.torchvision import TorchvisionEncoder
 from glovita.models.img_encoder.transformer import TransformerEncoder
-from glovita.models.feature_aggregator import aggregate_features, aggregated_feature_dim
+from glovita.models.feature_aggregator import aggregate_features, aggregated_feature_dim, validate_aggregation
 from glovita.models.heads.classification import ClassificationHead
 from glovita.models.heads.mil.bag_pool import BagPoolHead
 from glovita.models.heads.mil.clam import CLAM_MB, CLAM_SB
@@ -52,6 +52,7 @@ class ComposedModel(nn.Module):
         self.cls_head = head
         self.head = head
         self.feature_aggregation_method = feature_aggregation_method
+        self.num_prefix_tokens = int(getattr(encoder, "num_prefix_tokens", 1))
         self.latest_aux_loss = None
 
     def _sync_encoder_model(self):
@@ -83,7 +84,7 @@ class ComposedModel(nn.Module):
                 )
         else:
             tensor_features = features
-        pooled = aggregate_features(tensor_features, self.feature_aggregation_method)
+        pooled = aggregate_features(tensor_features, self.feature_aggregation_method, self.num_prefix_tokens)
         return self.cls_head(pooled)
 
 
@@ -136,12 +137,14 @@ def build_encoder(config) -> nn.Module:
             type=config.type,
             pretrained=config.pretrained,
             weight_dir=config.weight_dir,
+            input_channels=config.input_channels,
         )
     if isinstance(config, Dinov3EncoderConfig):
         return Dinov3Encoder(
             type=config.type,
             pretrained=config.pretrained,
             weight_dir=config.weight_dir,
+            input_channels=config.input_channels,
         )
     if isinstance(config, CuriaEncoderConfig):
         return CuriaEncoder(
@@ -149,6 +152,7 @@ def build_encoder(config) -> nn.Module:
             pretrained=config.pretrained,
             input_channels=config.input_channels,
             drop_path_rate=config.drop_path_rate,
+            normalize=config.normalize,
         )
     if isinstance(config, ResidualEncoderConfig):
         return ResidualEncoder(
@@ -192,7 +196,8 @@ def build_encoder(config) -> nn.Module:
     raise ValueError(f"Unsupported encoder config: {type(config).__name__}")
 
 
-def build_head(config, input_dim: int, output_dim: int) -> nn.Module:
+def build_head(config, input_dim: int, output_dim: int, encoder: nn.Module | None = None) -> nn.Module:
+    """Build the head; `encoder` sizes heads that consume encoder stages (FramewiseDecoder1D)."""
     if isinstance(config, ClassificationHeadConfig):
         return ClassificationHead(
             input_dim=input_dim,
@@ -233,6 +238,21 @@ def build_head(config, input_dim: int, output_dim: int) -> nn.Module:
             init_std=config.init_std,
         )
     if isinstance(config, FramewiseDecoder1DHeadConfig):
+        keys = [config.stem_key, config.layer2_key, config.layer3_key, config.layer4_key]
+        in_channels = None
+        if encoder is not None:
+            if not getattr(encoder, "return_intermediates", False):
+                raise ValueError(
+                    "The framewise_decoder_1d head needs a video encoder with return_intermediates=True."
+                )
+            available = getattr(encoder, "intermediate_channels", {})
+            missing = [key for key in keys if key not in available]
+            if missing:
+                raise ValueError(
+                    f"The framewise_decoder_1d head needs the encoder stages {missing}, but the encoder returns "
+                    f"{list(available)}. Set the encoder's intermediate_names and the head's *_key options."
+                )
+            in_channels = [available[key] for key in keys]
         return FramewiseDecoder1D(
             num_classes=output_dim,
             num_clip_frames=config.num_clip_frames,
@@ -240,9 +260,15 @@ def build_head(config, input_dim: int, output_dim: int) -> nn.Module:
             layer2_key=config.layer2_key,
             layer3_key=config.layer3_key,
             layer4_key=config.layer4_key,
+            in_channels=in_channels,
         )
     if isinstance(config, RegressionHeadConfig):
-        return RegressionHead(input_dim=input_dim, out_dim=config.out_dim, dropout=config.dropout)
+        if config.out_dim is not None and config.out_dim != output_dim:
+            raise ValueError(
+                f"Regression head out_dim={config.out_dim} does not match the {output_dim} target(s) of the data "
+                "(num_classes); leave out_dim unset to use the data's value."
+            )
+        return RegressionHead(input_dim=input_dim, out_dim=output_dim, dropout=config.dropout)
     raise ValueError(f"Unsupported head config: {type(config).__name__}")
 
 
@@ -259,12 +285,15 @@ def build_model(config: ModelConfig, output_dim: int) -> ComposedModel:
     if head_uses_raw_features:
         head_input_dim = encoder.output_dim
     else:
+        num_prefix_tokens = int(getattr(encoder, "num_prefix_tokens", 1))
+        validate_aggregation(config.feature_aggregation_method, encoder.features_are_tokens, num_prefix_tokens)
         head_input_dim = aggregated_feature_dim(
             embed_dim=encoder.output_dim,
             method=config.feature_aggregation_method,
             features_are_tokens=encoder.features_are_tokens,
+            num_prefix_tokens=num_prefix_tokens,
         )
-    head = build_head(config.head, head_input_dim, output_dim)
+    head = build_head(config.head, head_input_dim, output_dim, encoder=encoder)
     return ComposedModel(
         encoder=encoder,
         head=head,

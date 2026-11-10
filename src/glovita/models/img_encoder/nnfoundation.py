@@ -175,6 +175,9 @@ def load_pretrained_weights(
 ) -> None:
     plan = checkpoint["nnssl_adaptation_plan"]
     prefixes = (plan["key_to_stem"], plan["key_to_encoder"])
+    # PRIMUS register tokens are part of the pretrained encoder but live outside the stem/encoder keys
+    extra_keys = [key for key in ("register_tokens",) if key in checkpoint["network_weights"] and key in network.state_dict()]
+    prefixes = prefixes + tuple(extra_keys)
     pretrained_dict = {k: v for k, v in checkpoint["network_weights"].items() if k.startswith(prefixes)}
 
     key_to_lpe = plan.get("key_to_lpe")
@@ -268,6 +271,7 @@ class nnFoundationEncoder(nn.Module):
         else:
             raise NotImplementedError(f"Unsupported nnFoundation architecture: {type(self.model).__name__}")
         self.features_are_tokens = False
+        self.num_prefix_tokens = 0
 
     def forward_features(self, x: torch.Tensor) -> torch.Tensor:
         features = self.forward_token_grid(x)

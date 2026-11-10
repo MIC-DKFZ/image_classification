@@ -25,11 +25,11 @@ from typing import Literal
 
 import numpy as np
 import torch
-from pydantic import BaseModel, Field
+from pydantic import Field
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from glovita.cli.extract_bags import VolumeDataset, merge
+from glovita.cli.extract_bags import ShardingMixin, VolumeDataset, load_labels, merge, shard_case_ids, zscore_params
 from glovita.configs.cli import parse_cli
 from glovita.configs.model import CuriaEncoderConfig
 from glovita.models.factory import build_encoder
@@ -38,7 +38,7 @@ from glovita.models.img_encoder.curia import preprocess_curia_slices
 FEATURE_KEYS = {"cls": ("cls",), "patch_mean": ("patch_mean",), "cls_patch_mean": ("cls", "patch_mean")}
 
 
-class ExtractSliceBagsConfig(BaseModel):
+class ExtractSliceBagsConfig(ShardingMixin):
     """Slice-wise MIL bag extraction for 3D CT volumes with a 2D Curia encoder."""
 
     data_root_dir: Path = Field(description="generic_3d_dataset root with images/ (LPS-oriented), labels.json and splits.json.")
@@ -52,6 +52,12 @@ class ExtractSliceBagsConfig(BaseModel):
         default="cls", description="Per-slice feature written by merge (into output_dir/<features>/): CLS token, mean patch token, or both concatenated."
     )
     images_dir: str = Field(default="images", description="Image folder inside data_root_dir.")
+    labels_file: str = Field(default="labels.json", description="Label file inside data_root_dir ({case: class index, one-hot or multi-hot list}).")
+    split_file: str = Field(default="splits.json", description="Split file inside data_root_dir (one split dict or a list of per-fold dicts).")
+    subtask: Literal["multiclass", "multilabel"] | None = Field(
+        default=None,
+        description="How list labels are read (see glovita_extract_bags --subtask). None reads it from dataset.json.",
+    )
     plane: Literal["axial", "coronal", "sagittal"] = Field(default="axial", description="Slicing plane.")
     slice_step: int = Field(default=1, ge=1, description="Use every n-th slice.")
     image_size: int = Field(default=512, ge=16, description="Square slice size fed to the encoder (Curia-2 was trained at 512).")
@@ -63,23 +69,13 @@ class ExtractSliceBagsConfig(BaseModel):
     batch_size: int = Field(default=64, ge=1, description="Slices per encoder forward pass.")
     precision: Literal["bf16", "fp16", "fp32"] = Field(default="bf16", description="Autocast precision of the encoder.")
     num_workers: int = Field(default=2, ge=0, description="Dataloader workers (volume loading).")
-    num_shards: int = Field(default=1, ge=1, description="Split the cases over this many jobs.")
-    shard_id: int = Field(default=0, ge=0, description="Index of this job's shard.")
     case_ids: list[str] | None = Field(default=None, description="Only process these cases (for testing).")
     feature_dtype: Literal["float16", "float32"] = Field(default="float16", description="Storage dtype of the features.")
 
 
 def _hu_params(root: Path) -> dict[str, tuple[float, float]]:
     """Per-case (zscore_mean, zscore_std) from cases.csv, or {} if the volumes are not stored as z-scores."""
-    cases_csv = root / "cases.csv"
-    if not cases_csv.exists():
-        return {}
-    import pandas as pd
-
-    df = pd.read_csv(cases_csv, dtype={"case_id": str})
-    if not {"zscore_mean", "zscore_std"} <= set(df.columns):
-        return {}
-    return {c: (float(m), float(s)) for c, m, s in zip(df["case_id"], df["zscore_mean"], df["zscore_std"])}
+    return zscore_params(root)
 
 
 def to_slice_stack(volume: torch.Tensor, plane: str) -> torch.Tensor:
@@ -96,8 +92,8 @@ def to_slice_stack(volume: torch.Tensor, plane: str) -> torch.Tensor:
 @torch.no_grad()
 def extract(config: ExtractSliceBagsConfig) -> None:
     root = config.data_root_dir
-    labels = json.loads((root / "labels.json").read_text())
-    case_ids = sorted(config.case_ids or labels)[config.shard_id :: config.num_shards]
+    labels = load_labels(config)
+    case_ids = shard_case_ids(config, labels)
     case_dir = config.output_dir / "cases"
     case_dir.mkdir(parents=True, exist_ok=True)
     todo = [c for c in case_ids if not (case_dir / f"{c}.npz").exists()]
@@ -106,7 +102,8 @@ def extract(config: ExtractSliceBagsConfig) -> None:
         return
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    encoder = build_encoder(config.encoder).eval().to(device)
+    # preprocess_curia_slices already z-scores each slice: no second normalisation inside the encoder
+    encoder = build_encoder(config.encoder.model_copy(update={"normalize": "none"})).eval().to(device)
     autocast_dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": None}[config.precision]
 
     hu_params = _hu_params(root)
@@ -122,6 +119,8 @@ def extract(config: ExtractSliceBagsConfig) -> None:
         "instance_size": instance_size,
         "image_axes": "zyx",
         "images_dir": config.images_dir,
+        "labels_file": config.labels_file,
+        "split_file": config.split_file,
         "slice_step": config.slice_step,
         "image_size": config.image_size,
         "clip_below_air": config.clip_below_air,
@@ -129,6 +128,8 @@ def extract(config: ExtractSliceBagsConfig) -> None:
         "foreground_hu": config.foreground_hu,
         "precision": config.precision,
         "feature_dim": int(encoder.output_dim),
+        "num_shards": config.num_shards,
+        "shard_id": config.shard_id,
     }
     (config.output_dir / f"extract_config_shard{config.shard_id}.json").write_text(json.dumps(meta, indent=2))
 

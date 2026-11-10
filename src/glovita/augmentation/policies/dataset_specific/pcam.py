@@ -2,9 +2,6 @@ from __future__ import annotations
 
 import albumentations as A
 import cv2
-from albumentations.pytorch import ToTensorV2
-
-from glovita.augmentation.policies.adapters import AlbumentationsTransformAdapter
 from glovita.augmentation.policies.metadata import TrainPolicySpec
 from glovita.augmentation.policies.two_dim import defaults as defaults_2d
 
@@ -44,23 +41,21 @@ def build_train_transform_native(
     mean: tuple[float, ...] = defaults_2d.IMAGENET_MEAN,
     std: tuple[float, ...] = defaults_2d.IMAGENET_STD,
 ):
-    return AlbumentationsTransformAdapter(
-        A.Compose(
-            [
-                A.HorizontalFlip(p=0.5),
-                A.VerticalFlip(p=0.5),
-                A.Rotate(limit=(-180, 180), border_mode=cv2.BORDER_REFLECT, p=0.5),
-                A.ColorJitter(
-                    brightness=0.15,
-                    contrast=0.15,
-                    saturation=0.15,
-                    hue=0.0,
-                    p=0.5,
-                ),
-                A.Normalize(mean, std),
-                ToTensorV2(),
-            ]
-        )
+    return defaults_2d.albumentations_pipeline(
+        [
+            A.HorizontalFlip(p=0.5),
+            A.VerticalFlip(p=0.5),
+            A.Rotate(limit=(-180, 180), border_mode=cv2.BORDER_REFLECT, p=0.5),
+            defaults_2d.ColorJitter(
+                brightness=0.15,
+                contrast=0.15,
+                saturation=0.15,
+                hue=0.0,
+                p=0.5,
+            ),
+        ],
+        mean=mean,
+        std=std,
     )
 
 
@@ -69,14 +64,7 @@ def build_test_transform_native(
     mean: tuple[float, ...] = defaults_2d.IMAGENET_MEAN,
     std: tuple[float, ...] = defaults_2d.IMAGENET_STD,
 ):
-    return AlbumentationsTransformAdapter(
-        A.Compose(
-            [
-                A.Normalize(mean, std),
-                ToTensorV2(),
-            ]
-        )
-    )
+    return defaults_2d.albumentations_pipeline([], mean=mean, std=std)
 
 
 SPATIAL_DIM = 2

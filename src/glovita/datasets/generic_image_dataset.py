@@ -7,8 +7,10 @@ from typing import Literal
 
 import numpy as np
 import torch
-from PIL import Image
 from torch.utils.data import Dataset
+
+from glovita.datasets.image_io import image_to_tensor, load_image, validate_image_modes
+from glovita.datasets.splits import check_no_folds, load_split_file
 
 
 class GenericImageDataset(Dataset):
@@ -21,9 +23,22 @@ class GenericImageDataset(Dataset):
       ``root/images_dir/<split_name>/...``
 
     Supported label sources:
-    - ``folder``: infer the class name from the first label directory
+    - ``folder``: the class name is the first directory below ``images_dir`` (below
+      ``images_dir/<split name>`` when the path contains a split folder); every sample
+      must sit in a class directory
     - ``json``: read a path->label mapping from JSON
     - ``csv``: read a path/label table from CSV
+
+    JSON/CSV labels may be class indices (``1``, ``"1"``, ``"1.0"``) or class names
+    (``"cat"``). Names map to their position in ``class_names`` or, without
+    ``class_names``, to their index among the sorted names of the labels file.
+
+    ``fold`` selects one fold of a split file with several folds (see
+    ``glovita.datasets.splits``); ``split_source="subdirs"`` has no folds.
+
+    ``case_ids`` are the image paths relative to ``images_dir`` without suffix
+    (posix separators). Images are loaded with ``glovita.datasets.image_io.load_image``
+    (``channels`` / ``intensity``).
     """
 
     def __init__(
@@ -46,8 +61,12 @@ class GenericImageDataset(Dataset):
         class_names: list[str] | None = None,
         task: Literal["Classification", "Regression"] = "Classification",
         strict: bool = True,
+        fold: str | None = None,
+        channels: Literal["rgb", "native"] = "rgb",
+        intensity: Literal["dtype", "minmax", "raw"] = "dtype",
     ):
         super().__init__()
+        validate_image_modes(channels, intensity)
         self.root = Path(root)
         self.split = split
         self.transform = transform
@@ -59,6 +78,9 @@ class GenericImageDataset(Dataset):
         self.allowed_exts = tuple(ext.lower() for ext in allowed_exts)
         self.task = task
         self.strict = strict
+        self.fold = fold
+        self.channels = channels
+        self.intensity = intensity
         self.split_names = {
             "train": train_split_name,
             "val": val_split_name,
@@ -68,15 +90,28 @@ class GenericImageDataset(Dataset):
         split_name = self._resolve_split_name(split)
         self._split_file = self.root / split_file
         self._labels_file = self.root / labels_file
+        if split_source == "subdirs":
+            check_no_folds(fold, f"split_source='subdirs' ({self.images_root})")
+            self._split_payload = None
+        else:
+            self._split_payload = load_split_file(self._split_file, fold)
         self._external_label_map = self._load_external_label_map()
         self.class_to_idx = self._build_class_to_idx(class_names)
         samples = self._build_samples(split_name)
 
         self.img_paths = [path for path, _ in samples]
+        self.case_ids = [self._case_id(path) for path in self.img_paths]
         if self.task == "Regression":
             self.labels = np.asarray([float(label) for _, label in samples], dtype=np.float32)
         else:
             self.labels = np.asarray([int(label) for _, label in samples], dtype=np.int64)
+
+    def _case_id(self, path: Path) -> str:
+        try:
+            relative = path.relative_to(self.images_root)
+        except ValueError:
+            relative = Path(path.name)
+        return relative.with_suffix("").as_posix()
 
     def _resolve_split_name(self, split: str) -> str:
         if split not in self.split_names:
@@ -107,10 +142,7 @@ class GenericImageDataset(Dataset):
         return samples
 
     def _samples_from_split_file(self, split_name: str) -> list[tuple[Path, int | float]]:
-        if not self._split_file.exists():
-            raise FileNotFoundError(f"Split file not found: {self._split_file}")
-        with self._split_file.open("r", encoding="utf-8") as f:
-            split_payload = json.load(f)
+        split_payload = self._split_payload
         if split_name not in split_payload:
             raise ValueError(
                 f"Split {split_name!r} not present in {self._split_file}. "
@@ -161,38 +193,59 @@ class GenericImageDataset(Dataset):
             return mapping
 
     def _build_class_to_idx(self, class_names: list[str] | None) -> dict[str, int]:
-        if self.task != "Classification" or self.label_source != "folder":
+        if self.task != "Classification":
             return {}
         if class_names is not None:
+            if len(set(class_names)) != len(class_names):
+                raise ValueError(f"class_names contains duplicates: {class_names}")
             return {name: idx for idx, name in enumerate(class_names)}
+        if self.label_source != "folder":
+            # class names only when the labels file uses names instead of indices
+            names = {str(v).strip() for v in self._external_label_map.values() if _parse_index(v) is None}
+            return {name: idx for idx, name in enumerate(sorted(names))}
 
+        # discover classes from the resolved image paths with the same rule as the per-sample labels
+        discovered: set[str] = set()
         if self.split_source == "subdirs":
-            roots = [self.images_root / split_name for split_name in self.split_names.values()]
-            discovered = {
-                path.name
-                for split_root in roots
-                if split_root.exists()
-                for path in split_root.iterdir()
-                if path.is_dir()
-            }
-        else:
-            if not self._split_file.exists():
-                discovered = set()
-            else:
-                with self._split_file.open("r", encoding="utf-8") as f:
-                    split_payload = json.load(f)
-                discovered = set()
-                for values in split_payload.values():
-                    for sample_id in values:
-                        class_name = self._infer_class_name_from_path_id(str(sample_id))
+            for split_name in self.split_names.values():
+                split_root = self.images_root / split_name
+                if not split_root.exists():
+                    continue
+                for path in split_root.rglob("*"):
+                    if path.is_file() and path.suffix.lower() in self.allowed_exts:
+                        class_name = self._infer_class_name_from_path(path, split_root=split_root)
                         if class_name is not None:
                             discovered.add(class_name)
+        else:
+            for split_name, values in self._split_payload.items():
+                for sample_id in values:
+                    path = self._resolve_path_from_id(str(sample_id), split_name=split_name)
+                    class_name = self._infer_class_name_from_path(path, split_root=None) if path is not None else None
+                    if class_name is not None:
+                        discovered.add(class_name)
         if not discovered:
             raise ValueError(
-                "Could not infer folder-based class names automatically. "
-                "Pass class_names explicitly or use label_source='json'/'csv'."
+                "Could not infer folder-based class names automatically: no sample lies in a class directory "
+                f"below {self.images_root}. Pass class_names explicitly or use label_source='json'/'csv'."
             )
         return {name: idx for idx, name in enumerate(sorted(discovered))}
+
+    def _convert_label(self, raw_label, path: Path) -> int | float:
+        if self.task == "Regression":
+            try:
+                return float(raw_label)
+            except (TypeError, ValueError):
+                raise ValueError(f"Regression label {raw_label!r} of {path} is not a number.") from None
+        name = str(raw_label).strip()
+        if name in self.class_to_idx:
+            return self.class_to_idx[name]
+        index = _parse_index(raw_label)
+        if index is None:
+            raise ValueError(
+                f"Label {raw_label!r} of {path} is neither a class index nor one of the class names "
+                f"{sorted(self.class_to_idx)}."
+            )
+        return index
 
     def _resolve_path_from_id(self, sample_id: str, *, split_name: str) -> Path | None:
         sample_path = Path(sample_id)
@@ -231,7 +284,10 @@ class GenericImageDataset(Dataset):
         if self.label_source == "folder":
             class_name = self._infer_class_name_from_path(path, split_root=split_root)
             if class_name is None:
-                raise ValueError(f"Could not infer class label from path {path}.")
+                raise ValueError(
+                    f"Could not infer a class from {path}: folder labels need the image inside a class directory "
+                    f"below {self.images_root} (or below {self.images_root}/<split name>)."
+                )
             if class_name not in self.class_to_idx:
                 raise KeyError(f"Unknown folder class {class_name!r}; known classes: {sorted(self.class_to_idx)}")
             return self.class_to_idx[class_name]
@@ -240,8 +296,7 @@ class GenericImageDataset(Dataset):
         lookup_keys = self._candidate_label_keys(path, split_name=split_name, sample_id=sample_id)
         for key in lookup_keys:
             if key in self._external_label_map:
-                raw_label = self._external_label_map[key]
-                return float(raw_label) if self.task == "Regression" else int(raw_label)
+                return self._convert_label(self._external_label_map[key], path)
 
         if self.strict:
             raise KeyError(
@@ -284,47 +339,32 @@ class GenericImageDataset(Dataset):
                 ordered.append(candidate)
         return ordered
 
-    def _infer_class_name_from_path_id(self, sample_id: str) -> str | None:
-        parts = Path(sample_id).parts
-        split_names = set(self.split_names.values())
-        for idx, part in enumerate(parts):
-            if part in split_names and idx + 1 < len(parts):
-                return parts[idx + 1]
-        if parts:
-            return parts[0]
-        return None
-
     def _infer_class_name_from_path(self, path: Path, *, split_root: Path | None) -> str | None:
+        """First directory below the split root / images_dir (skipping a split folder); None without one."""
         if split_root is not None:
-            rel = path.relative_to(split_root)
-            if rel.parts:
-                return rel.parts[0]
+            parts = path.relative_to(split_root).parts
+            return parts[0] if len(parts) >= 2 else None
 
-        rel_to_images = None
-        try:
-            rel_to_images = path.relative_to(self.images_root)
-        except ValueError:
-            pass
-
-        if rel_to_images is not None and rel_to_images.parts:
-            first = rel_to_images.parts[0]
-            if first in set(self.split_names.values()) and len(rel_to_images.parts) > 1:
-                return rel_to_images.parts[1]
-            return first
-        return None
+        for base in (self.images_root, self.root):
+            try:
+                parts = path.relative_to(base).parts
+            except ValueError:
+                continue
+            if len(parts) >= 3 and parts[0] in set(self.split_names.values()):
+                return parts[1]
+            return parts[0] if len(parts) >= 2 else None
+        return path.parent.name or None
 
     def __len__(self) -> int:
         return len(self.img_paths)
 
     def __getitem__(self, idx: int):
-        img_path = self.img_paths[idx]
-        image = Image.open(img_path).convert("RGB")
+        image = load_image(self.img_paths[idx], self.channels, self.intensity)
 
         if self.transform is not None:
             image = self.transform(image)
         else:
-            image_np = np.ascontiguousarray(np.array(image), dtype=np.uint8)
-            image = torch.from_numpy(image_np).permute(2, 0, 1).contiguous().float()
+            image = image_to_tensor(image)
 
         label = self.labels[idx]
         if self.task == "Regression":
@@ -332,3 +372,18 @@ class GenericImageDataset(Dataset):
         else:
             target = int(label)
         return image, target
+
+
+def _parse_index(raw_label) -> int | None:
+    """Class index from an int, an integral float or a numeric string ("1", "1.0"); None otherwise."""
+    if isinstance(raw_label, bool):
+        return int(raw_label)
+    if isinstance(raw_label, (int, np.integer)):
+        return int(raw_label)
+    try:
+        value = float(str(raw_label).strip())
+    except ValueError:
+        return None
+    if not np.isfinite(value) or value != int(value):
+        raise ValueError(f"Class label {raw_label!r} is not an integer class index.")
+    return int(value)

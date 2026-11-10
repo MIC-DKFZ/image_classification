@@ -1,71 +1,12 @@
 import torch
-from peft import get_peft_model, AdaLoraConfig
-from glovita.models.peft.arch import PRIMUS_MODULE_MAPPING, backbone_arch_name, resolve_target_modules
+from peft import AdaLoraConfig
 
+from glovita.models.peft.hf_peft import apply_hf_peft, resolve_targets
 
-MODEL_TO_ARCH_MAPPING = {
-    "VisionTransformer": "VisionTransformer",
-    "DinoVisionTransformer": "DinoVisionTransformer",
-    "DINOv3ViTModel": "DINOv3ViTModel",
-    "ViTModel": "ViTModel",
-    "ViTMAEModel": "ViTModel",
-    "Eva": "Eva",
-    "Primus": "Primus",
-}
-
-MODULE_MAPPING = {
-    "VisionTransformer": {
-        "attn.proj":  "attn.proj",
-        "attn.q_proj": "attn.qkv",  # only exists as qkv, q/k/v usually fused in timm
-        "attn.k_proj": "attn.qkv",  # only exists as qkv, q/k/v usually fused in timm
-        "attn.v_proj": "attn.qkv",  # only exists as qkv, q/k/v usually fused in timm
-        "mlp.fc1":    "mlp.fc1",
-        "mlp.fc1_g":  "mlp.fc1_g",  # exists only in gated variants
-        "mlp.fc1_x":  "mlp.fc1_x",  # exists only in gated variants
-        "mlp.fc2":    "mlp.fc2",
-    },
-    "DinoVisionTransformer": {
-        "attn.proj":  "attn.proj",
-        "attn.q_proj": "attn.qkv",
-        "attn.k_proj": "attn.qkv",
-        "attn.v_proj": "attn.qkv",
-        "mlp.fc1":    "mlp.fc1",
-        "mlp.fc1_g":  "mlp.fc1_g",
-        "mlp.fc1_x":  "mlp.fc1_x",
-        "mlp.fc2":    "mlp.fc2",
-    },
-    "DINOv3ViTModel": {
-        "attn.proj":  "attention.o_proj",
-        "attn.q_proj": "attention.q_proj",
-        "attn.k_proj": "attention.k_proj",
-        "attn.v_proj": "attention.v_proj",
-        "mlp.fc1":    "mlp.up_proj",
-        "mlp.fc1_g":  "mlp.up_proj",
-        "mlp.fc1_x":  "mlp.up_proj",
-        "mlp.fc2":    "mlp.down_proj",
-    },
-    "ViTModel": {
-        "attn.proj":  "attention.output.dense",
-        "attn.q_proj": "attention.attention.query",
-        "attn.k_proj": "attention.attention.key",
-        "attn.v_proj": "attention.attention.value",
-        "mlp.fc1":    "intermediate.dense",
-        "mlp.fc1_g":  "intermediate.dense",
-        "mlp.fc1_x":  "intermediate.dense",
-        "mlp.fc2":    "output.dense",
-    },
-    "Eva": {
-        "attn.proj":  "attn.proj",
-        "attn.q_proj": "attn.q_proj",
-        "attn.k_proj": "attn.k_proj",
-        "attn.v_proj": "attn.v_proj",
-        "mlp.fc1":    "mlp.fc1",
-        "mlp.fc1_g":  "mlp.fc1_g",
-        "mlp.fc1_x":  "mlp.fc1_x",
-        "mlp.fc2":    "mlp.fc2",
-    },
-    "Primus": PRIMUS_MODULE_MAPPING,
-}
+# Default schedule as fractions of the optimizer steps: full init rank for the first 10% (warm-up),
+# rank budget reduced cubically until the last 20%, which train with the final allocation.
+DEFAULT_TINIT_FRACTION = 0.1
+DEFAULT_TFINAL_FRACTION = 0.2
 
 
 class AdaLoRA:
@@ -99,45 +40,31 @@ class AdaLoRA:
         adalora_beta2,
         adalora_tinit,
         adalora_deltaT,
+        adalora_tfinal=None,
         *args, **kwargs,
     ):
-        target_arch = MODEL_TO_ARCH_MAPPING[backbone_arch_name(self.model)]
-        module_mapping = MODULE_MAPPING[target_arch]
-        adalora_target_modules = resolve_target_modules(module_mapping, adalora_target_modules)
-
         adalora_config = AdaLoraConfig(
             target_r=adalora_rank,
             init_r=adalora_init_rank,
             lora_alpha=adalora_alpha,
             lora_dropout=adalora_dropout,
-            target_modules=adalora_target_modules,
+            target_modules=resolve_targets(self, adalora_target_modules, "adalora"),
             use_rslora=use_rslora,
             init_lora_weights=init_lora_weights,
             bias=lora_bias,
             orth_reg_weight=adalora_orth_reg_weight,
             beta1=adalora_beta1,
             beta2=adalora_beta2,
-            tinit=adalora_tinit,
+            tinit=adalora_tinit or 0,
+            tfinal=adalora_tfinal or 0,
             deltaT=adalora_deltaT,
-            # Placeholder: AdaLoraConfig requires total_step > tinit + tfinal (tfinal defaults to 0);
-            # maybe_setup_adalora sets the real value.
-            total_step=adalora_tinit + 1,
+            # Placeholder: AdaLoraConfig requires total_step > tinit + tfinal;
+            # maybe_setup_adalora sets the real value (and the default tinit / tfinal).
+            total_step=(adalora_tinit or 0) + (adalora_tfinal or 0) + 1,
         )
-
-        self.model = get_peft_model(self.model, adalora_config)
-
-        for param in self.model.parameters():
-            param.requires_grad = False
-
-        unfreeze_subs = ["head", "classifier", "cls_head", "lora"]
-        if lora_bias == "all":
-            unfreeze_subs.append(".bias")
-        elif lora_bias == "lora_only":
-            unfreeze_subs.append("base_layer.bias")
-
-        for name, param in self.model.named_parameters():
-            if any(sub in name for sub in unfreeze_subs):
-                param.requires_grad = True
+        apply_hf_peft(self, adalora_config)
+        # None: derived from the number of optimizer steps in maybe_setup_adalora
+        self._adalora_schedule = (adalora_tinit, adalora_tfinal)
 
         self._adalora_orth_reg_weight = adalora_orth_reg_weight
         self.register_forward_hook(_add_orth_reg_loss)
@@ -164,7 +91,12 @@ def maybe_setup_adalora(model, optimizer, total_steps: int, accelerator) -> None
     if not hasattr(base_model, "_adalora_orth_reg_weight"):
         return
     peft_model = base_model.model
+    tinit, tfinal = getattr(base_model, "_adalora_schedule", (None, None))
     for config in peft_model.peft_config.values():
+        if tinit is None:
+            config.tinit = int(DEFAULT_TINIT_FRACTION * total_steps)
+        if tfinal is None:
+            config.tfinal = int(DEFAULT_TFINAL_FRACTION * total_steps)
         if total_steps <= config.tinit + config.tfinal:
             raise ValueError(f"AdaLoRA needs more than tinit + tfinal = {config.tinit + config.tfinal} steps, got {total_steps}.")
         config.total_step = total_steps
@@ -189,4 +121,5 @@ def maybe_setup_adalora(model, optimizer, total_steps: int, accelerator) -> None
     getattr(optimizer, "optimizer", optimizer).register_step_post_hook(_after_step)
 
     if accelerator.is_main_process:
-        print(f"[AdaLoRA] Rank allocation over {total_steps} optimizer steps.")
+        config = next(iter(peft_model.peft_config.values()))
+        print(f"[AdaLoRA] Rank allocation over {total_steps} optimizer steps (tinit={config.tinit}, tfinal={config.tfinal}).")

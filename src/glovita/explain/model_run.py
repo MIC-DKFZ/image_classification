@@ -298,8 +298,7 @@ class _ModelRun:
         self.dtype = autocast_dtype(config.precision, device)
         self.multilabel = getattr(data, "subtask", None) == "multilabel"
         self.num_classes = int(getattr(data, "num_classes", None) or 1)
-        if self.num_classes < 2 and not self.multilabel:
-            raise SkipRun("explanations need a classification run with at least two classes (or a multilabel run)")
+        self.single_logit = self.num_classes == 1 and not self.multilabel  # binary classification with one logit
         self.root = Path(getattr(self.dataset, "root", root))
         image_dir = _image_dir(self.dataset)
         self.case_ids = _case_ids(self.dataset, image_dir)
@@ -331,6 +330,14 @@ def _region_rows(voxel_maps: dict[str, np.ndarray], block: tuple[int, ...], mask
 
 def _prediction(run: _ModelRun, logits: torch.Tensor, y, config: ExplainConfig) -> tuple[dict, torch.Tensor, float]:
     """Table columns of the prediction, the target vector over the logits and the faithfulness orientation."""
+    if run.single_logit:  # binary classification with one logit: explain it, i.e. the evidence for class 1
+        p = float(logits.sigmoid()[0])
+        prediction = int(p > 0.5)
+        label = int(round(float(torch.as_tensor(y).reshape(-1)[0])))
+        target = torch.ones(1)
+        row = {"label": label, "prediction": prediction, "correct": int(prediction == label),
+               "prob_predicted": p if prediction else 1.0 - p, "target_class": 1, "prob_target": p}
+        return row, target.to(logits.device), -1.0 if prediction == 0 else 1.0
     if run.multilabel:  # explain the logit of one label: present (p > 0.5) or absent
         probs = logits.sigmoid()
         target_class = config.target_class if config.target_class is not None else int(probs.argmax())
@@ -462,7 +469,7 @@ def _explain_run(run: _ModelRun, ckpt_path: Path, config: ExplainConfig, methods
     out_dir = config.output_dir / name
     (out_dir / "relevance").mkdir(parents=True, exist_ok=True)
     precision = {None: "fp32", torch.bfloat16: "bf16", torch.float16: "fp16"}[run.dtype]
-    kind = "multilabel" if run.multilabel else f"{run.num_classes}-class"
+    kind = "multilabel" if run.multilabel else ("binary (one logit)" if run.single_logit else f"{run.num_classes}-class")
     print(f"\n{name}: end-to-end {kind} run, {len(run.case_ids)} {config.split} cases, methods {', '.join(methods)}, {precision} on {run.device}")
     if run.multilabel and config.contrast == "rest":
         print("  multilabel: each case explains the logit of one label (--target_class, default: the most probable label)")

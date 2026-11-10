@@ -1,67 +1,8 @@
 import math
 import torch
 import torch.nn as nn
-from glovita.models.peft.arch import backbone_arch_name
 
-
-MODEL_TO_ARCH_MAPPING = {
-    "VisionTransformer": "VisionTransformer",
-    "DinoVisionTransformer": "DinoVisionTransformer",
-    "DINOv3ViTModel": "DINOv3ViTModel",
-    "ViTModel": "ViTModel",
-    "ViTMAEModel": "ViTModel",
-    "Primus": "Primus",
-}
-
-BLOCK_MARKERS = {
-    "VisionTransformer":     ["norm1", "attn", "norm2", "mlp"],
-    "DinoVisionTransformer": ["norm1", "attn", "norm2", "mlp"],
-    "DINOv3ViTModel":        ["norm1", "attention", "norm2", "mlp"],
-    "ViTModel":              ["layernorm_before", "attention", "layernorm_after", "intermediate"],
-    "Primus":                ["norm1", "attn", "norm2", "mlp"],
-}
-
-# (logical_type, dot_path_within_block)
-# Layers sharing the same logical_type share one (up, down) pair of factor matrices.
-FACT_TARGETS = {
-    "VisionTransformer": [
-        ("qkv",  "attn.qkv"),   # fused Q,K,V; shared up/down dim = (3D, D)
-        ("proj", "attn.proj"),
-        ("fc1",  "mlp.fc1"),
-        ("fc2",  "mlp.fc2"),
-    ],
-    "DinoVisionTransformer": [
-        ("qkv",  "attn.qkv"),   # fused Q,K,V; shared up/down dim = (3D, D)
-        ("proj", "attn.proj"),
-        ("fc1",  "mlp.fc1"),
-        ("fc2",  "mlp.fc2"),
-    ],
-    "DINOv3ViTModel": [
-        ("q",    "attention.q_proj"),
-        ("k",    "attention.k_proj"),
-        ("v",    "attention.v_proj"),
-        ("proj", "attention.o_proj"),
-        ("fc1",  "mlp.up_proj"),
-        ("fc2",  "mlp.down_proj"),
-    ],
-    "ViTModel": [
-        ("q",    "attention.attention.query"),
-        ("k",    "attention.attention.key"),
-        ("v",    "attention.attention.value"),
-        ("proj", "attention.output.dense"),
-        ("fc1",  "intermediate.dense"),
-        ("fc2",  "output.dense"),
-    ],
-    "Primus": [
-        ("q",     "attn.q_proj"),
-        ("k",     "attn.k_proj"),
-        ("v",     "attn.v_proj"),
-        ("proj",  "attn.proj"),
-        ("fc1_g", "mlp.fc1_g"),
-        ("fc1_x", "mlp.fc1_x"),
-        ("fc2",   "mlp.fc2"),
-    ],
-}
+from glovita.models.peft.arch import freeze_backbone, get_module, require_blocks
 
 
 class FacTContainer(nn.Module):
@@ -117,47 +58,28 @@ class FacT:
     def __init__(self, fact_r, *args, **kwargs):
         self.fact_container = _attach_fact(self.model, fact_r)
 
-        for param in self.model.parameters():
-            param.requires_grad = False
-        # self.fact_container and head live outside self.model → remain trainable
+        freeze_backbone(self)
+        # self.fact_container and the head live outside self.model and remain trainable
 
 
 def _attach_fact(model: nn.Module, r: int) -> FacTContainer:
-    target_arch = MODEL_TO_ARCH_MAPPING[backbone_arch_name(model)]
-    block_markers = BLOCK_MARKERS[target_arch]
-    fact_targets = FACT_TARGETS[target_arch]
+    blocks = require_blocks(model, "fact")
 
-    # Pass 1: collect blocks in order; infer dims from the first block
-    blocks = []
+    # Dims per weight type from the first block; layers sharing a type share one (up, down) pair
+    first_block, first_layout = blocks[0][1], blocks[0][2]
     dims = {}
-
-    for blk in model.modules():
-        if not all(hasattr(blk, m) for m in block_markers):
-            continue
-        if not blocks:
-            for lt, dot_path in fact_targets:
-                try:
-                    submod = _get_module(blk, dot_path)
-                    if isinstance(submod, nn.Linear):
-                        dims[lt] = (submod.weight.shape[0], submod.weight.shape[1])
-                except (AttributeError, KeyError):
-                    pass
-        blocks.append(blk)
-
-    if not blocks:
-        raise RuntimeError("FacT: no transformer blocks found in model.")
+    for lt, path in first_layout.sublayers(include_norms=False):
+        submod = get_module(first_block, path)
+        dims[lt] = (submod.out_features, submod.in_features)
 
     container = FacTContainer(dims=dims, n_layers=len(blocks), r=r)
 
-    # Pass 2: attach one forward hook per (block, weight_type) pair
-    for layer_idx, blk in enumerate(blocks):
-        for lt, dot_path in fact_targets:
-            if lt not in dims:
-                continue
-            try:
-                submod = _get_module(blk, dot_path)
-            except (AttributeError, KeyError):
-                continue
+    # One forward hook per (block, weight_type) pair
+    for layer_idx, (_, blk, layout) in enumerate(blocks):
+        for lt, path in layout.sublayers(include_norms=False):
+            submod = get_module(blk, path)
+            if dims.get(lt) != (submod.out_features, submod.in_features):
+                raise ValueError(f"FacT: {path} of block {layer_idx} has a different shape than in block 0.")
 
             def _make_hook(ct, logical_type, li):
                 def hook(_, inputs, output):
@@ -170,14 +92,3 @@ def _attach_fact(model: nn.Module, r: int) -> FacTContainer:
             submod.register_forward_hook(_make_hook(container, lt, layer_idx))
 
     return container
-
-
-def _get_module(module: nn.Module, name: str) -> nn.Module:
-    """Traverse a module hierarchy by dot-separated name and return the submodule."""
-    current = module
-    for attr in name.split("."):
-        if attr in current._modules:
-            current = current._modules[attr]
-        else:
-            current = getattr(current, attr)
-    return current

@@ -1,113 +1,23 @@
-
-
-import json
-import os
-from pathlib import Path
-
-import numpy as np
 import torch
-from PIL import Image
-from torch.utils.data import Dataset
+
+from glovita.datasets.split_image_dataset import SplitFileImageDataset
 
 
+class Flowers102Data(SplitFileImageDataset):
+    """Flowers-102 dataset loader. Sample ids are paths relative to root.
 
-class Flowers102Data(Dataset):
-    def __init__(
-        self,
-        root,
-        split,
-        transform=None,
-        split_file="splits.json",
-        labels_file="labels.json",
-        allowed_exts=(".jpg", ".jpeg", ".png"),
-        strict=True,
-    ):
-        """
-        Flowers-102 dataset loader.
+    Folder layout:
+        root/
+          images/
+            train/1/image_001.jpg
+            valid/...
+            test/...
+          labels.json       {"images/train/1/image_001.jpg": 0, ...}
+          splits.json       {"train":[...], "val":[...], "test":[...]} or per-fold splits
+    """
 
-        Folder layout:
-            root/
-              images/
-                train/
-                  1/
-                    image_001.jpg
-                  2/
-                    image_002.jpg
-                valid/
-                  ...
-                test/
-                  ...
-              labels.json       {"images/train/1/image_001.jpg": 0, ...}
-              splits.json       {"train":[...], "val":[...], "test":[...]}
-
-        Args:
-            split: "train" | "val" | "test"
-            transform: optional callable
-            strict: if True, raise on missing labels/files; else skip them.
-        """
-        super().__init__()
-        self.root = Path(root)
-        self.split = split
-        self.transform = transform
-        self.allowed_exts = tuple(e.lower() for e in allowed_exts)
-        self.strict = strict
-
-        split_path = self.root / split_file
-        labels_path = self.root / labels_file
-
-        # Load split ids
-        with open(split_path, "r", encoding="utf-8") as f:
-            splits = json.load(f)
-
-        if split not in splits:
-            raise ValueError(f"Split '{split}' not in {split_path}. Keys: {list(splits.keys())}")
-
-        self.img_files = [str(x) for x in splits[split]]
-
-        # Load labels
-        with open(labels_path, "r", encoding="utf-8") as f:
-            label_map = json.load(f)
-
-        # Build final file list + labels
-        kept_files = []
-        kept_labels = []
-
-        for img_id in self.img_files:
-            if img_id not in label_map:
-                if self.strict:
-                    raise KeyError(f"Missing label for image id '{img_id}' in {labels_path}")
-                continue
-
-            path = self.root / img_id
-            if not path.exists() or not path.is_file():
-                if self.strict:
-                    raise FileNotFoundError(f"Missing image for id '{img_id}' at {path}")
-                continue
-
-            kept_files.append(path)
-            kept_labels.append(label_map[img_id])
-
-        self.img_paths = kept_files
-        self.labels = np.asarray(kept_labels, dtype=np.int64)
-
-    def __getitem__(self, idx):
-        img_path = self.img_paths[idx]
-        y = int(self.labels[idx])
-
-        img = Image.open(img_path).convert("RGB")
-
-        if self.transform:
-            # Transform expects PIL Image or numpy array
-            img = self.transform(img)
-        else:
-            # No transform - convert to tensor manually
-            img_np = np.ascontiguousarray(np.array(img), dtype=np.uint8)
-            img = torch.from_numpy(img_np).permute(2, 0, 1).contiguous().float()
-
-        return img, y
-
-    def __len__(self):
-        return len(self.img_paths)
+    default_images_dir = ""
+    default_allowed_exts = (".jpg", ".jpeg", ".png")
 
 
 if __name__ == '__main__':

@@ -8,8 +8,9 @@ Modes:
     roi_crop  `target_shape` crop centred on the bounding box of the mask labels in `roi_labels`, padded
               where it leaves the volume. No resampling, so the source spacing is kept.
 
-Both modes pad images with the volume minimum (air) and masks with 0. dataset.json, labels.json and
-splits.json are copied from the source; cases.csv records per-case geometry and QC (ROI truncation, lesion
+Both modes pad images with the volume minimum (air) and masks with 0. dataset.json is copied from the
+source; labels.json and splits.json are copied restricted to the cases with an output (failed cases and
+cases outside --case_ids are left out, so every listed case can be loaded); cases.csv records per-case geometry and QC (ROI truncation, lesion
 coverage). Existing outputs are skipped, so the run can be resumed.
 
 Usage:
@@ -20,7 +21,6 @@ Usage:
 import argparse
 import json
 import os
-import shutil
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from multiprocessing import get_context
@@ -148,6 +148,22 @@ def process_case(case_id: str, args) -> dict:
             "seconds": round(time.time() - t0, 1)}
 
 
+def write_filtered_splits(src_path: Path, dst_path: Path, keep: set[str]):
+    """Copy a split file (single split, list of folds or dict of folds) keeping only the ids in `keep`."""
+    splits = json.loads(src_path.read_text())
+
+    def _filter(split: dict) -> dict:
+        return {name: [c for c in ids if c in keep] for name, ids in split.items()}
+
+    if isinstance(splits, list):
+        splits = [_filter(fold) for fold in splits]
+    elif splits and all(isinstance(v, dict) for v in splits.values()):
+        splits = {name: _filter(fold) for name, fold in splits.items()}
+    else:
+        splits = _filter(splits)
+    dst_path.write_text(json.dumps(splits, indent=2))
+
+
 def _worker_init():
     os.nice(19)
     try:
@@ -207,9 +223,11 @@ def main():
             if i % 50 == 0 or i == len(todo):
                 print(f"[{i}/{len(todo)}] {n_err} errors", flush=True)
 
-    # metadata: copy the source files and add the derivation
-    for name in ("labels.json", "splits.json"):
-        shutil.copy(src / name, dst / name)
+    # metadata: the source labels/splits restricted to cases with an output, plus the derivation
+    done = {c for c in case_ids if c in results and (dst / "images" / f"{c}.b2nd").exists()}
+    out_labels = {c: v for c, v in labels.items() if c in done}
+    (dst / "labels.json").write_text(json.dumps(out_labels, indent=2))
+    write_filtered_splits(src / "splits.json", dst / "splits.json", done)
     dataset_json = json.loads((src / "dataset.json").read_text())
     dataset_json.update(
         {
@@ -223,6 +241,10 @@ def main():
             },
         }
     )
+    if "num_cases" in dataset_json:
+        dataset_json["num_cases"] = len(out_labels)
+    if "num_pdac" in dataset_json:
+        dataset_json["num_pdac"] = int(sum(int(v) for v in out_labels.values()))
     if args.mode == "resize":
         dataset_json["spacing"] = "per case, see cases.csv"
     (dst / "dataset.json").write_text(json.dumps(dataset_json, indent=2))

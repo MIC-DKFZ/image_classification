@@ -1,147 +1,43 @@
-
-
-import json
 import os
-from pathlib import Path
 
-import numpy as np
 import pandas as pd
 import torch
-from PIL import Image
-from torch.utils.data import Dataset
 
-from .blosc2io import Blosc2IO
+from glovita.datasets.split_image_dataset import SplitFileImageDataset
 
-class EyePACSData(Dataset):
-    def __init__(
-        self,
-        root,
-        split,
-        transform=None,
-        images_dir="train",
-        split_file="splits.json",
-        labels_file="trainLabels.csv",
-        image_col="image",
-        label_col="level",
-        allowed_exts=(".jpeg", ".jpg", ".png", ".tif", ".tiff"),
-        strict=True,
-    ):
-        """
-        EyePACS / Kaggle DR Dataset with minimal splits.json.
 
-        Folder layout (example):
-            root/
-              train/              (images)
-              trainLabels.csv
-              splits.json         {"train":[...], "val":[...], "test":[...]}
+class EyePACSData(SplitFileImageDataset):
+    """EyePACS / Kaggle DR dataset with a minimal splits.json.
 
-        Args:
-            split: "train" | "val" | "test"
-            transform: optional callable that matches your MRNet style:
-                       transform(**{"image": <tensor or array>})["image"]
-                       (e.g., Albumentations wrapper). If None, returns torch tensor.
-            strict: if True, raise on missing labels/files; else silently skip them.
-        """
-        super().__init__()
-        self.root = Path(root)
-        self.split = split
-        self.transform = transform
-        self.img_dir = self.root / images_dir
-        self.allowed_exts = tuple(e.lower() for e in allowed_exts)
-        self.strict = strict
+    Folder layout (example):
+        root/
+          train/              (images)
+          trainLabels.csv     columns image, level
+          splits.json         {"train":[...], "val":[...], "test":[...]} or per-fold splits
 
-        split_path = self.root / split_file
-        labels_path = self.root / labels_file
+    Ids may be stored as "10_left" or "10_left.jpeg"; labels are keyed by the stem.
+    """
 
-        # ---- load split ids ----
-        with open(split_path, "r", encoding="utf-8") as f:
-            splits = json.load(f)
+    default_images_dir = "train"
+    default_allowed_exts = (".jpeg", ".jpg", ".png", ".tif", ".tiff")
 
-        if split not in splits:
-            raise ValueError(f"Split '{split}' not in {split_path}. Keys: {list(splits.keys())}")
+    def __init__(self, root, split, transform=None, labels_file="trainLabels.csv", image_col="image", label_col="level", **kwargs):
+        self.image_col = image_col
+        self.label_col = label_col
+        super().__init__(root, split, transform, labels_file=labels_file, **kwargs)
 
-        # IDs may be stored as "10_left" or "10_left.jpeg"
-        self.img_files = [str(x) for x in splits[split]]
-
-        # ---- load labels ----
+    def _load_label_map(self, labels_path):
         df = pd.read_csv(labels_path)
-        if image_col not in df.columns or label_col not in df.columns:
-            raise ValueError(f"{labels_path} must contain columns '{image_col}' and '{label_col}'")
+        if self.image_col not in df.columns or self.label_col not in df.columns:
+            raise ValueError(f"{labels_path} must contain columns '{self.image_col}' and '{self.label_col}'")
+        df = df[[self.image_col, self.label_col]].dropna().copy()
+        return dict(zip(df[self.image_col].astype(str), df[self.label_col].astype(int)))
 
-        df = df[[image_col, label_col]].dropna().copy()
-        df[image_col] = df[image_col].astype(str)
-        df[label_col] = df[label_col].astype(int)
+    def _label_key(self, sample_id):
+        return os.path.splitext(sample_id)[0]
 
-        # Kaggle EyePACS labels typically keyed by stem (no extension)
-        label_map = dict(zip(df[image_col], df[label_col]))
-
-        # ---- build final file list + labels (filter/validate) ----
-        kept_files = []
-        kept_labels = []
-
-        for raw_id in self.img_files:
-            stem = os.path.splitext(raw_id)[0]
-
-            if stem not in label_map:
-                if self.strict:
-                    raise KeyError(f"Missing label for image id '{stem}' in {labels_path}")
-                continue
-
-            path = self._resolve_image_path(raw_id)
-            if path is None:
-                if self.strict:
-                    raise FileNotFoundError(f"Missing image for id '{raw_id}' under {self.img_dir}")
-                continue
-
-            kept_files.append(path)                # Path
-            kept_labels.append(label_map[stem])    # int
-
-        self.img_paths = kept_files
-        self.labels = np.asarray(kept_labels, dtype=np.int64)
-
-    def _resolve_image_path(self, raw_id: str) -> Path | None:
-        """
-        Resolve an ID to an existing file path.
-        - If ID already includes extension and exists -> use it
-        - Else try allowed extensions appended to stem
-        """
-        p = self.img_dir / raw_id
-        if p.exists() and p.is_file():
-            return p
-
-        stem = os.path.splitext(raw_id)[0]
-        for ext in self.allowed_exts:
-            p2 = self.img_dir / f"{stem}{ext}"
-            if p2.exists() and p2.is_file():
-                return p2
-
-        # Last resort: any file with matching stem (handles weird/uppercase ext)
-        for cand in self.img_dir.glob(f"{stem}.*"):
-            if cand.is_file() and cand.suffix.lower() in self.allowed_exts:
-                return cand
-
-        return None
-
-    def __getitem__(self, idx):
-        img_path = self.img_paths[idx]
-        y = int(self.labels[idx])
-
-        img = Image.open(img_path).convert("RGB")
-
-        if self.transform:
-            # Transform expects PIL Image or numpy array
-            img = self.transform(img)
-        else:
-            # No transform - convert to tensor manually
-            img_np = np.ascontiguousarray(np.array(img), dtype=np.uint8)
-            img = torch.from_numpy(img_np).permute(2, 0, 1).contiguous().float()
-
-        return img, y
-
-
-    def __len__(self):
-        return len(self.img_paths)
-
+    def _resolve_path(self, sample_id):
+        return self._resolve_with_extensions(sample_id)
 
 
 if __name__ == '__main__':

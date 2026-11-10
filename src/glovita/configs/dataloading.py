@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 
@@ -22,7 +24,15 @@ class DataloadingConfig(BaseModel):
     timeout: float = Field(default=0.0, ge=0.0, description="DataLoader worker timeout in seconds.")
     drop_last_train: bool = Field(default=False, description="Drop the last incomplete training batch.")
     drop_last_eval: bool = Field(default=False, description="Drop the last incomplete validation/test batch.")
-    shuffle_train: bool = Field(default=True, description="Shuffle the training dataset each epoch.")
+    shuffle_train: bool = Field(default=True, description="Shuffle the training dataset each epoch (ignored with sampler='class_balanced').")
+    sampler: Literal["default", "class_balanced"] = Field(
+        default="default",
+        description=(
+            "Training sampler. 'class_balanced' draws len(train) samples with replacement, weighted by inverse class "
+            "frequency (multilabel: frequency of the sample's rarest positive label; samples without positives form "
+            "their own group). Not available for regression."
+        ),
+    )
     shuffle_eval: bool = Field(default=False, description="Shuffle validation/test data. Usually left disabled.")
     use_worker_init_fn: bool = Field(default=True, description="Use the repo worker seeding function for reproducible workers.")
 

@@ -1,159 +1,109 @@
 import math
+
 import torch
 import torch.nn as nn
-from functools import partial
-from types import SimpleNamespace
-from glovita.models.peft.arch import backbone_arch_name
+import torch.nn.functional as F
+
+from glovita.models.peft.adapt_former import add_to_branch, first_tensor, mlp_anchor
+from glovita.models.peft.arch import attach_grid_recorder, find_patch_embed_conv, get_module, require_blocks, unfreeze_head
+from glovita.models.peft.ssf import output_dim
 
 
-MODEL_TO_ARCH_MAPPING = {
-    "VisionTransformer": "VisionTransformer",
-    "DinoVisionTransformer": "DinoVisionTransformer",
-    "DINOv3ViTModel": "DINOv3ViTModel",
-    "ViTModel": "ViTModel",
-    "ViTMAEModel": "ViTModel",
-    "Primus": "Primus",
-}
+class QuickGELU(nn.Module):
+    """x · sigmoid(1.702 x), the activation of the official Convpass."""
 
-# Reuses AdaptFormer's hook anchor points (parallel mode):
-#   "parallel"   — pre-hook target: captures x before the second LayerNorm
-#   "sequential" — post-hook target: fires after the full block for the residual add
-MODULE_MAPPING = {
-    "VisionTransformer":     {"block_modules": ["norm1", "attn", "norm2", "mlp"],                              "parallel": "norm2",          "sequential": "drop_path2"},
-    "DinoVisionTransformer": {"block_modules": ["norm1", "attn", "norm2", "mlp"],                              "parallel": "norm2",          "sequential": "mlp.drop"},
-    "DINOv3ViTModel":        {"block_modules": ["norm1", "attention", "norm2", "mlp"],                              "parallel": "norm2",          "sequential": "drop_path"},
-    "ViTModel":              {"block_modules": ["layernorm_before", "attention", "layernorm_after", "intermediate"],  "parallel": "layernorm_after","sequential": "output.dropout"},
-    "Primus":                {"block_modules": ["norm1", "attn", "norm2", "mlp"],                              "parallel": "norm2",          "sequential": "drop_path2"},
-}
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x * torch.sigmoid(1.702 * x)
 
 
 class ConvpassModule(nn.Module):
     """
-    Convolutional bypass adapter.
+    Convolutional bypass (official PETL-ViT design), 2D or 3D:
 
-    Forward path:
-      1. Linear down-project all tokens (CLS + patches): D → bottleneck
-      2. GELU activation
-      3. Separate CLS and patch tokens
-      4. Reshape patch tokens to 2D spatial grid [B, bottleneck, H, W]
-      5. 3×3 Conv  (captures local spatial structure absent in ViT attention)
-      6. Reshape back to sequence [B, N, bottleneck]
-      7. Recombine with CLS
-      8. Linear up-project: bottleneck → D
+      1. Linear down-projection of all tokens: D → bottleneck, QuickGELU
+      2. Patch tokens: reshaped to their grid [B, bottleneck, *grid], 3×3(×3) conv, flattened back
+      3. Prefix tokens (CLS / registers): the same conv applied to a 1×1 map, i.e. only its
+         centre tap (as the official code does for the CLS token)
+      4. QuickGELU, dropout, linear up-projection: bottleneck → D
 
-    Zero-initialised up-projection → ΔW = 0 at the start of training.
-    CLS token bypasses the conv (down → act → up only), consistent with its
-    non-spatial role.
+    The grid is read from `grid_ctx.grid`, which a hook on the patch embedding sets on every
+    forward; the number of prefix tokens is the token count minus the grid size, so any input
+    shape, non-square grids and models with or without CLS / register tokens work.
     """
 
-    def __init__(self, d_model: int, bottleneck: int, dropout: float = 0.0, scale: float = 1.0):
+    def __init__(self, d_model: int, bottleneck: int, dropout: float, spatial_dims: int, grid_ctx):
         super().__init__()
-        self.down  = nn.Linear(d_model, bottleneck)
-        self.conv  = nn.Conv2d(bottleneck, bottleneck, kernel_size=3, padding=1)
-        self.up    = nn.Linear(bottleneck, d_model)
-        self.act   = nn.GELU()
-        self.drop  = nn.Dropout(dropout)
-        self.scale = scale
-
-        _init_convpass(self)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # x: [B, L, D]  — L = CLS + (optional register tokens) + patch tokens
-        # Patch tokens are always last; use the largest perfect square ≤ L-1 as N_patch.
-        import math
-        B, L, _ = x.shape
-        H = math.isqrt(L - 1)        # e.g. isqrt(196)=14 (standard), isqrt(200)=14 (DINOv3)
-        N_patch = H * H              # number of spatial patch tokens
-        n_prefix = L - N_patch       # CLS + register tokens (1 standard, 5 for DINOv3)
-
-        h = self.act(self.down(x))                  # [B, L, bottleneck]
-
-        prefix_h = h[:, :n_prefix, :]               # [B, n_prefix, bottleneck]
-        patch_h  = h[:, n_prefix:, :]               # [B, N_patch,  bottleneck]
-
-        # 2-D convolution on patch tokens
-        patch_h = patch_h.permute(0, 2, 1).reshape(B, -1, H, H)     # [B, bottleneck, H, H]
-        patch_h = self.conv(patch_h)                                   # [B, bottleneck, H, H]
-        patch_h = patch_h.reshape(B, -1, N_patch).permute(0, 2, 1)   # [B, N_patch, bottleneck]
-
-        h = torch.cat([prefix_h, patch_h], dim=1)  # [B, L, bottleneck]
-        h = self.drop(self.act(h))                  # second GELU + dropout (matches official)
-        return self.up(h) * self.scale              # [B, L, D]
-
-
-class ConvpassModule3d(nn.Module):
-    """
-    3D convolutional bypass for PRIMUS: the patch tokens form a D×H×W grid and
-    there is no CLS token (only optional register tokens in front). The grid
-    shape is read from `grid_ctx.grid`, which a hook on the patch embedding
-    sets on every forward, so any input shape works.
-    """
-
-    def __init__(self, d_model: int, bottleneck: int, dropout: float, scale: float, grid_ctx: SimpleNamespace):
-        super().__init__()
-        self.down  = nn.Linear(d_model, bottleneck)
-        self.conv  = nn.Conv3d(bottleneck, bottleneck, kernel_size=3, padding=1)
-        self.up    = nn.Linear(bottleneck, d_model)
-        self.act   = nn.GELU()
-        self.drop  = nn.Dropout(dropout)
-        self.scale = scale
+        conv = nn.Conv2d if spatial_dims == 2 else nn.Conv3d
+        self.down = nn.Linear(d_model, bottleneck)
+        self.conv = conv(bottleneck, bottleneck, kernel_size=3, padding=1)
+        self.up = nn.Linear(bottleneck, d_model)
+        self.act = QuickGELU()
+        self.drop = nn.Dropout(dropout)
         self.grid_ctx = grid_ctx
 
-        _init_convpass(self)
+        # Official init: Xavier down-projection, conv starts as identity, zero up-projection (no-op at start)
+        nn.init.xavier_uniform_(self.down.weight)
+        nn.init.zeros_(self.down.bias)
+        nn.init.zeros_(self.conv.weight)
+        with torch.no_grad():
+            self.conv.weight[(slice(None), slice(None)) + self._center()] += torch.eye(bottleneck)
+        nn.init.zeros_(self.conv.bias)
+        nn.init.zeros_(self.up.weight)
+        nn.init.zeros_(self.up.bias)
+
+    def _center(self) -> tuple:
+        return tuple(k // 2 for k in self.conv.kernel_size)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # x: [B, L, D] — L = register tokens + D*H*W patch tokens (raster order)
+        if x.ndim != 3:
+            raise ValueError(f"Convpass needs token sequences [B, L, D], got shape {tuple(x.shape)}.")
         B, L, _ = x.shape
         grid = self.grid_ctx.grid
-        n_prefix = L - math.prod(grid)
+        n_patch = math.prod(grid)
+        n_prefix = L - n_patch
+        if n_prefix < 0:
+            raise RuntimeError(f"Convpass: {L} tokens but a patch grid of {grid} ({n_patch} tokens); token dropping is not supported.")
 
-        h = self.act(self.down(x))                 # [B, L, bottleneck]
-        prefix_h = h[:, :n_prefix, :]
-        patch_h  = h[:, n_prefix:, :].transpose(1, 2).reshape(B, -1, *grid)  # [B, bottleneck, D, H, W]
-        patch_h  = self.conv(patch_h).flatten(2).transpose(1, 2)             # [B, N_patch, bottleneck]
+        h = self.act(self.down(x))                                           # [B, L, bottleneck]
+        patch_h = h[:, n_prefix:].transpose(1, 2).reshape(B, -1, *grid)     # [B, bottleneck, *grid]
+        patch_h = self.conv(patch_h).flatten(2).transpose(1, 2)             # [B, N_patch, bottleneck]
+        prefix_h = F.linear(h[:, :n_prefix], self.conv.weight[(slice(None), slice(None)) + self._center()], self.conv.bias)
 
-        h = self.drop(self.act(torch.cat([prefix_h, patch_h], dim=1)))      # second GELU + dropout
-        return self.up(h) * self.scale                                       # [B, L, D]
-
-
-def _init_convpass(module: nn.Module) -> None:
-    """Official ConvPass init: Xavier down-projection, conv starts as identity, zero up-projection."""
-    nn.init.xavier_uniform_(module.down.weight)
-    nn.init.zeros_(module.down.bias)
-    nn.init.zeros_(module.conv.weight)
-    center = tuple(k // 2 for k in module.conv.kernel_size)
-    with torch.no_grad():
-        module.conv.weight[(slice(None), slice(None)) + center] += torch.eye(module.conv.out_channels)
-    nn.init.zeros_(module.conv.bias)
-    nn.init.zeros_(module.up.weight)
-    nn.init.zeros_(module.up.bias)
+        h = self.drop(self.act(torch.cat([prefix_h, patch_h], dim=1)))
+        return self.up(h)                                                    # [B, L, D]
 
 
 class Convpass:
     """
-    Convpass (PETL-ViT, AAAI 2023): convolutional bypass adapter for ViT.
+    Convpass (PETL-ViT, Jie & Deng 2022): convolutional bypasses for ViTs.
 
-    Inserts a ConvpassModule in parallel with the FFN of every transformer
-    block via forward hooks (no backbone modification). The spatial conv
-    injects local inductive bias that self-attention lacks, making this
-    adapter complementary to attention-based PEFT methods.
+    As in the official implementation, every transformer block gets two bypasses, one beside the
+    attention and one beside the MLP, each fed with the *normalised* block input:
 
-    Hook structure mirrors AdaptFormer-parallel:
-      • pre-hook  on norm2 : captures x before the second LN, runs the conv bypass
-      • post-hook on block : adds the bypass output to the block's final output
+        x = x + Attn_branch(x) + s · Convpass_attn(norm1(x))
+        x = x + MLP_branch(x)  + s · Convpass_mlp(norm2(x))
 
-    Paper / repo: https://github.com/JieShibo/PETL-ViT
+    inserted with forward hooks (no backbone edits). The branches are what the block adds to the
+    residual stream (after LayerScale where present), so the bypass is never scaled by the layer
+    scale. PRIMUS (3D patch grid) gets 3D convolutions.
+
+    Differences from the official code: the bottleneck, dropout and scale s are configurable
+    (official: 8, 0.1, per-dataset s), and in blocks with stochastic depth the bypass is added
+    after drop_path where the block applies drop_path after its layer scale parameter (Eva/PRIMUS).
+
+    Paper / repo: https://arxiv.org/abs/2207.07039, https://github.com/JieShibo/PETL-ViT
     """
 
     def __init__(
         self,
-        bottleneck: int = 64,
+        bottleneck: int = 8,
         dropout: float = 0.0,
         scale: float = 1.0,
         freeze_backbone: bool = True,
         *args, **kwargs,
     ):
         attach_convpass_with_hooks(self.model, bottleneck, dropout, scale, freeze_backbone)
+        unfreeze_head(self)
 
 
 def attach_convpass_with_hooks(
@@ -163,74 +113,39 @@ def attach_convpass_with_hooks(
     scale: float,
     freeze_backbone: bool,
 ):
-    target_arch = MODEL_TO_ARCH_MAPPING[backbone_arch_name(model)]
-    mapping     = MODULE_MAPPING[target_arch]
-    hooked      = []
+    blocks = require_blocks(model, "convpass")
+    spatial_dims = 3 if isinstance(find_patch_embed_conv(model), nn.Conv3d) else 2
+    grid_ctx = attach_grid_recorder(model)
+    adapters = []
 
-    grid_ctx = None
-    if target_arch == "Primus":
-        # Record the 3D token grid from the patch embedding output [B, C, D, H, W]
-        grid_ctx = SimpleNamespace(grid=None)
+    for _, blk, layout in blocks:
+        for branch, norm_path in (("attn", layout.norm1), ("mlp", layout.norm2)):
+            norm = get_module(blk, norm_path)
+            adapter = ConvpassModule(output_dim(norm), bottleneck, dropout, spatial_dims, grid_ctx)
+            setattr(blk, f"convpass_{branch}", adapter)
+            adapters.append(adapter)
+            if branch == "attn":
+                anchor = get_module(blk, layout.attn_anchor)
+            else:
+                anchor = mlp_anchor(blk, layout, "Convpass")
+            state = {}
 
-        def _grid_hook(mod, inputs, output):
-            grid_ctx.grid = tuple(output.shape[2:])
+            def norm_hook(_mod, _inputs, output, adapter=adapter, state=state):
+                state["delta"] = adapter(first_tensor(output)) * scale
 
-        model.down_projection.register_forward_hook(_grid_hook)
+            def branch_hook(_mod, _inputs, output, state=state):
+                delta = state.pop("delta", None)
+                if delta is None:
+                    raise RuntimeError("Convpass: a block branch ran without its normalised input.")
+                return add_to_branch(output, delta, "Convpass")
 
-    for blk in model.modules():
-        if not all(hasattr(blk, a) for a in mapping["block_modules"]):
-            continue
-
-        # Infer hidden dim from the first block module (a LayerNorm)
-        first_ln = _get_module(blk, mapping["block_modules"][0])
-        ns = first_ln.normalized_shape
-        d_model = ns[-1] if isinstance(ns, (list, tuple)) else int(ns)
-
-        if grid_ctx is not None:
-            blk.convpass = ConvpassModule3d(d_model=d_model, bottleneck=bottleneck, dropout=dropout, scale=scale, grid_ctx=grid_ctx)
-        else:
-            blk.convpass = ConvpassModule(d_model=d_model, bottleneck=bottleneck, dropout=dropout, scale=scale)
-        blk._convpass_adapt_x = None
-
-        # PRE-HOOK on norm2: capture x before LayerNorm, run conv bypass (no residual)
-        def _pre_hook(parent, mod, inputs):
-            (x,) = inputs
-            parent._convpass_adapt_x = parent.convpass(x)
-
-        # POST-HOOK on block's last op: add conv bypass to final block output
-        def _post_hook(parent, mod, inputs, output):
-            ax = parent._convpass_adapt_x
-            if ax is None or ax.shape[-1] != output.shape[-1]:
-                return output
-            parent._convpass_adapt_x = None
-            return output + ax
-
-        _get_module(blk, mapping["parallel"]).register_forward_pre_hook(
-            partial(_pre_hook, blk)
-        )
-        _get_module(blk, mapping["sequential"]).register_forward_hook(
-            partial(_post_hook, blk)
-        )
-
-        hooked.append(blk)
-
-    if not hooked:
-        raise RuntimeError("Convpass: no ViT-like blocks found in model.")
+            norm.register_forward_hook(norm_hook)
+            anchor.register_forward_hook(branch_hook)
 
     if freeze_backbone:
         for p in model.parameters():
             p.requires_grad = False
-        for name, p in model.named_parameters():
-            if "convpass" in name:
+        for adapter in adapters:
+            for p in adapter.parameters():
                 p.requires_grad = True
-
-
-def _get_module(module: nn.Module, name: str) -> nn.Module:
-    """Traverse a module hierarchy by dot-separated name and return the submodule."""
-    current = module
-    for attr in name.split("."):
-        if attr in current._modules:
-            current = current._modules[attr]
-        else:
-            current = getattr(current, attr)
-    return current
+    return adapters

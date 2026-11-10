@@ -13,6 +13,9 @@ class PrecomputedFeaturesDataset(Dataset):
     """HDF5-backed dataset for precomputed feature tensors.
 
     Supported file structures:
+    Labels keep their stored kind: integer class indices `(N,)`/`(B,)`, multi-hot
+    rows `(N, C)`/`(B, C)` (int64), or float regression targets (float32).
+
     - instance features:
       - `features`: shape `(N, D)`
       - `labels`: shape `(N,)`
@@ -51,7 +54,7 @@ class PrecomputedFeaturesDataset(Dataset):
                 )
             features = f[self.feature_key]
             labels = f[self.label_key]
-            self.labels = labels[:].astype("int64")
+            self.labels = _normalize_labels(labels[:])
             self.case_ids = [c.decode() if isinstance(c, bytes) else str(c) for c in f["case_ids"][:]] if "case_ids" in f else None
             # reading the whole array once avoids reopening and decompressing the file for every sample
             self._features = features[:] if preload else None
@@ -134,7 +137,8 @@ class PrecomputedFeaturesDataset(Dataset):
                 features = self._features[int(self.bag_ptr[index]) : int(self.bag_ptr[index + 1])]
             else:
                 features = self._features[index]
-            return torch.from_numpy(features).float(), torch.tensor(self.labels[index], dtype=torch.long)
+            # copy: a view into the cache would let in-place edits of a sample corrupt the cache
+            return torch.tensor(features, dtype=torch.float32), self._label(index)
         with h5py.File(self.file_path, "r") as f:
             features_ds = f[self.feature_key]
             if self.is_variable_bag_dataset:
@@ -143,5 +147,20 @@ class PrecomputedFeaturesDataset(Dataset):
                 features = torch.from_numpy(features_ds[start:end]).float()
             else:
                 features = torch.from_numpy(features_ds[index]).float()
-            label = torch.tensor(self.labels[index], dtype=torch.long)
-        return self._apply_standardization(features), label
+        return self._apply_standardization(features), self._label(index)
+
+    def _label(self, index: int) -> torch.Tensor:
+        """Label tensor of one sample: int64 class index or multi-hot row, or float32 regression target."""
+        return torch.tensor(self.labels[index])
+
+
+def _normalize_labels(labels: np.ndarray) -> np.ndarray:
+    """Integer/bool labels as int64, float labels as float32 (regression targets are never truncated)."""
+    labels = np.asarray(labels)
+    if labels.ndim not in (1, 2):
+        raise ValueError(f"labels must have shape (N,) or (N, C), got {labels.shape}.")
+    if np.issubdtype(labels.dtype, np.floating):
+        return labels.astype(np.float32)
+    if np.issubdtype(labels.dtype, np.integer) or labels.dtype == np.bool_:
+        return labels.astype(np.int64)
+    raise TypeError(f"labels must be numeric, got dtype {labels.dtype}.")

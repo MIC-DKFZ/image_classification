@@ -1,75 +1,35 @@
-from peft import get_peft_model, IA3Config
-from glovita.models.peft.arch import backbone_arch_name
+from peft import IA3Config
 
-
-MODEL_TO_ARCH_MAPPING = {
-    "VisionTransformer": "VisionTransformer",
-    "DinoVisionTransformer": "DinoVisionTransformer",
-    "DINOv3ViTModel": "DINOv3ViTModel",
-    "ViTModel": "ViTModel",
-    "ViTMAEModel": "ViTModel",
-    "Eva": "Eva",
-    "Primus": "Primus",
-}
-
-# attn_modules: K and V projections (or fused QKV for timm)
-# ff_modules:   first FFN linear (pre-activation); must be subset of attn_modules + ff_modules
-IA3_TARGETS = {
-    "VisionTransformer": {
-        "attn_modules": ["attn.qkv"],       # fused Q,K,V — scales the full 3D output
-        "ff_modules":   ["mlp.fc1"],
-    },
-    "DinoVisionTransformer": {
-        "attn_modules": ["attn.qkv"],       # fused Q,K,V — scales the full 3D output
-        "ff_modules":   ["mlp.fc1"],
-    },
-    "DINOv3ViTModel": {
-        "attn_modules": ["attention.k_proj", "attention.v_proj"],
-        "ff_modules":   ["mlp.up_proj"],
-    },
-    "ViTModel": {
-        "attn_modules": ["attention.attention.key", "attention.attention.value"],
-        "ff_modules":   ["intermediate.dense"],
-    },
-    "Eva": {
-        "attn_modules": ["attn.k_proj", "attn.v_proj"],  # Eva has separate q/k/v
-        "ff_modules":   ["mlp.fc1"],
-    },
-    "Primus": {
-        "attn_modules": ["attn.k_proj", "attn.v_proj"],
-        "ff_modules":   ["mlp.fc2"],  # SwiGLU: scale the hidden activation (fc2 input), as in the paper
-    },
-}
+from glovita.models.peft.arch import require_blocks
+from glovita.models.peft.hf_peft import apply_hf_peft
 
 
 class IA3:
     """
     IA³ — Infused Adapter by Inhibiting and Amplifying Inner Activations (NeurIPS 2022).
 
-    Learns one scaling vector l per targeted linear layer; the forward pass becomes:
-        output = (l ⊙ W·x)
-    Applied to K, V projections in attention and the pre-activation FFN output.
+    Learns one scaling vector per adapted layer:
+      • keys and values: the output of the K and V projections is scaled, l_k ⊙ K, l_v ⊙ V
+        (with a fused qkv projection the whole qkv output, i.e. also Q, is scaled);
+      • feed-forward: the hidden activation of the MLP is scaled, i.e. the *input* of the MLP output
+        projection (fc2 / down_proj / output.dense), as in the paper and peft's own mappings.
     Typically <0.1% of ViT-B parameters.
 
     Paper: https://arxiv.org/abs/2205.05638
     """
 
     def __init__(self, *args, **kwargs):
-        target_arch = MODEL_TO_ARCH_MAPPING[backbone_arch_name(self.model)]
-        targets = IA3_TARGETS[target_arch]
-
-        target_modules = list(dict.fromkeys(targets["attn_modules"] + targets["ff_modules"]))
+        attn_modules, ff_modules = [], []
+        for block_name, _, layout in require_blocks(self.model, "ia3"):
+            prefix = f"{block_name}." if block_name else ""
+            if layout.qkv is not None:
+                attn_modules.append(prefix + layout.qkv)
+            else:
+                attn_modules.extend(prefix + path for path in (layout.k, layout.v) if path is not None)
+            ff_modules.append(prefix + layout.fc2)
 
         ia3_config = IA3Config(
-            target_modules=target_modules,
-            feedforward_modules=targets["ff_modules"],
+            target_modules=attn_modules + ff_modules,
+            feedforward_modules=ff_modules,
         )
-
-        self.model = get_peft_model(self.model, ia3_config)
-
-        for param in self.model.parameters():
-            param.requires_grad = False
-
-        for name, param in self.model.named_parameters():
-            if any(sub in name for sub in ["head", "classifier", "cls_head", "ia3"]):
-                param.requires_grad = True
+        apply_hf_peft(self, ia3_config)

@@ -60,9 +60,10 @@ def _extract_add_log_args(args: Sequence[str]) -> tuple[list[str], dict[str, Any
         if token.startswith("--add_log.") or token.startswith("--add-log."):
             if "=" in token:
                 flag, raw_value = token.split("=", 1)
+            elif i + 1 >= len(args) or args[i + 1].startswith("--"):
+                # a bare flag (last token, or followed by the next option) is a boolean switch
+                flag, raw_value = token, "true"
             else:
-                if i + 1 >= len(args):
-                    raise ValueError(f"Missing value for logging-only CLI flag {token!r}.")
                 flag = token
                 raw_value = args[i + 1]
                 i += 1

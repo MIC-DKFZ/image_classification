@@ -61,13 +61,10 @@ glovita_train \
 glovita_train \
   --training.epochs 1 \
   --dataloading.batch_size 8 \
-  --data.dataset cifar10 \
-  --data.data_root_dir ./data \
-  --model.encoder.encoder_type timm \
-  --model.encoder.type resnet18 \
-  --model.encoder.no_pretrained \
-  --model.head.head_type classification \
-  logger:no-logger-config
+  data:cifar10_config --data.data_root_dir ./data \
+  model.encoder:timm_encoder_config --model.encoder.type resnet18 --model.encoder.no_pretrained \
+  model.head:classification_head_config \
+  logger:no_logger_config
 ```
 
 ## Related Docs

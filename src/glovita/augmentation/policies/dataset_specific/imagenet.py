@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import copy
+
 import torchvision.transforms as transforms
 from timm.data import create_transform
 
 from glovita.augmentation.policies.metadata import TrainPolicySpec
+from glovita.augmentation.policies.two_dim.normalization import ChannelAwareNormalize, EnsurePILImage
 from glovita.augmentation.policies.two_dim.randaugment import ImageNetPolicy, RandAugment
 
 MEAN = (0.485, 0.456, 0.406)
@@ -18,10 +21,11 @@ def build_baseline_transform(
 ):
     return transforms.Compose(
         [
+            EnsurePILImage("imagenet"),
             transforms.RandomResizedCrop(image_size),
             transforms.RandomHorizontalFlip(),
             transforms.ToTensor(),
-            transforms.Normalize(mean, std),
+            ChannelAwareNormalize(mean, std),
         ]
     )
 
@@ -34,13 +38,31 @@ def build_autoaugment_transform(
 ):
     return transforms.Compose(
         [
+            EnsurePILImage("imagenet"),
             transforms.RandomResizedCrop(image_size),
             transforms.RandomHorizontalFlip(),
             ImageNetPolicy(),
             transforms.ToTensor(),
-            transforms.Normalize(mean, std),
+            ChannelAwareNormalize(mean, std),
         ]
     )
+
+
+class _ModeAwareAugment:
+    """Run timm's PIL auto-augment with a fill colour that fits the image mode (grayscale-safe)."""
+
+    def __init__(self, augment) -> None:
+        self.augment = augment
+        self.single_band = copy.deepcopy(augment)
+        for op in getattr(self.single_band, "ops", []):
+            fill = op.kwargs.get("fillcolor")
+            if isinstance(fill, (tuple, list)):
+                op.kwargs["fillcolor"] = int(round(sum(fill) / len(fill)))
+
+    def __call__(self, img):
+        if len(img.getbands()) == 1:
+            return self.single_band(img)
+        return self.augment(img)
 
 
 def build_timm_randaugment_transform(
@@ -49,7 +71,7 @@ def build_timm_randaugment_transform(
     mean: tuple[float, ...] = MEAN,
     std: tuple[float, ...] = STD,
 ):
-    return create_transform(
+    transform = create_transform(
         input_size=image_size,
         is_training=True,
         mean=mean,
@@ -62,6 +84,16 @@ def build_timm_randaugment_transform(
         re_mode="pixel",
         re_count=1,
     )
+    # fit mean/std to the image's channel count and the fill colour to the image mode
+    transform.transforms = [EnsurePILImage("timm_randaugment")] + [
+        ChannelAwareNormalize(mean, std)
+        if isinstance(step, transforms.Normalize)
+        else _ModeAwareAugment(step)
+        if hasattr(step, "ops")
+        else step
+        for step in transform.transforms
+    ]
+    return transform
 
 
 def build_train_transform(
@@ -72,11 +104,12 @@ def build_train_transform(
 ):
     return transforms.Compose(
         [
+            EnsurePILImage("imagenet"),
             transforms.RandomResizedCrop(image_size),
             transforms.RandomHorizontalFlip(),
             RandAugment(),
             transforms.ToTensor(),
-            transforms.Normalize(mean, std),
+            ChannelAwareNormalize(mean, std),
         ]
     )
 
@@ -84,14 +117,19 @@ def build_train_transform(
 def build_test_transform(
     *,
     image_size: int = 448,
+    resize_size: int | None = None,
     mean: tuple[float, ...] = MEAN,
     std: tuple[float, ...] = STD,
 ):
+    # resize first (shorter side to image_size / 0.875 by default), like `default_224`
+    resize_size = resize_size if resize_size is not None else int(round(image_size / 0.875))
     return transforms.Compose(
         [
+            EnsurePILImage("imagenet"),
+            transforms.Resize(resize_size),
             transforms.CenterCrop(image_size),
             transforms.ToTensor(),
-            transforms.Normalize(mean, std),
+            ChannelAwareNormalize(mean, std),
         ]
     )
 
@@ -105,12 +143,13 @@ def build_train_transform_224(
 ):
     return transforms.Compose(
         [
+            EnsurePILImage("imagenet"),
             transforms.Resize(resize_size),
             transforms.RandomCrop(image_size),
             transforms.RandomHorizontalFlip(),
             RandAugment(),
             transforms.ToTensor(),
-            transforms.Normalize(mean, std),
+            ChannelAwareNormalize(mean, std),
         ]
     )
 
@@ -124,10 +163,11 @@ def build_test_transform_224(
 ):
     return transforms.Compose(
         [
+            EnsurePILImage("imagenet"),
             transforms.Resize(resize_size),
             transforms.CenterCrop(image_size),
             transforms.ToTensor(),
-            transforms.Normalize(mean, std),
+            ChannelAwareNormalize(mean, std),
         ]
     )
 

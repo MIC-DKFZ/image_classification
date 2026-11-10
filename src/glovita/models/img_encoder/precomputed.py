@@ -11,6 +11,7 @@ class PrecomputedEncoder(nn.Module):
         self.model = nn.Identity()
         self.output_dim = int(feature_dim)
         self.features_are_tokens = False
+        self.num_prefix_tokens = 0
 
     def forward_features(self, x):
         return x

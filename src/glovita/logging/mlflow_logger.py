@@ -33,6 +33,11 @@ class MlflowLogger(ExperimentLogger):
         self._mlflow = mlflow
         tracking_uri = config.tracking_uri or default_tracking_uri
         if tracking_uri is not None:
+            if tracking_uri.startswith("file:"):
+                from urllib.parse import urlparse
+                from urllib.request import url2pathname
+
+                Path(url2pathname(urlparse(tracking_uri).path)).mkdir(parents=True, exist_ok=True)
             mlflow.set_tracking_uri(tracking_uri)
         experiment_name = config.experiment_name or default_experiment_name
         mlflow.set_experiment(experiment_name)

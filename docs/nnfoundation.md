@@ -25,7 +25,8 @@ architectures:
 - `Primus` / `PrimusX` plans and the `PrimusS` / `PrimusB` / `PrimusM` / `PrimusL` presets
 
 Weight loading follows nnU-Net's `load_pretrained_weights`, restricted to the
-stem and encoder keys of the plan. The decoder is dropped.
+stem and encoder keys of the plan, plus the PRIMUS register tokens when the
+checkpoint has them. The decoder is dropped.
 
 Options:
 
@@ -33,7 +34,9 @@ Options:
   pretraining channels, the pretrained input projection is repeated and rescaled.
 - `--model.encoder.no_pretrained`: use only the architecture from the checkpoint.
 - `--model.encoder.drop_path_rate`: PRIMUS stochastic depth. Defaults to the
-  value in the checkpoint plan.
+  value in the checkpoint plan, or to 0.2 (the nnssl PRIMUS default) for the
+  `PrimusS` / `PrimusB` / `PrimusM` / `PrimusL` presets and plans that do not
+  store it.
 - `--model.encoder.input_shape`: input patch size. Defaults to the
   recommended downstream patch size from the checkpoint plan.
 
@@ -157,7 +160,13 @@ glovita_infer \
   --data.data_root_dir /path/to/dataset
 ```
 
-`predictions.pt` contains `preds`, `labels`, `probs`, and `case_ids`.
+`predictions.pt` contains the ensemble's `preds`, `labels`, `probs` and `case_ids`
+(or those of the single run) and, under `runs`, every run's checkpoint, logits,
+predictions, probabilities and metrics. The `data:` block only relocates the data
+(root, split and label files): augmentation, classes and fold stay those of each
+run, and `--split val` always scores a run on its own fold. Runs are grouped by
+dataset, task and class count; a test-set ensemble needs one group with matching
+cases (`--no_ensemble` scores the runs separately).
 
 Explain the predictions of a fine-tuned run (which voxels speak for or against a
 class, an exact split over the PRIMUS output tokens, mask agreement, figures) with

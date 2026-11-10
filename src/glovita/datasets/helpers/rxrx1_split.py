@@ -4,11 +4,16 @@ Create splits.json for RxRx1 dataset.
 
 RxRx1 has a metadata.csv that contains:
 - site_id (unique ID for each image)
+- experiment (e.g. HEPG2-01; one batch of plates)
 - cell_type (HEPG2, RPE, HUVEC, U2OS)
 - dataset (train/test) - already has splits!
 - sirna_id (treatment label)
 
-We'll use the existing train/test split and create a validation split from train.
+We keep the official train/test split (disjoint experiments) and split the training
+experiments into train and val, so that val, like test, measures generalisation to
+unseen experimental batches. Both sites of a well, all wells of a plate and all plates
+of an experiment stay in one split. Test rows whose siRNA does not occur in train are
+dropped (they have no class index).
 """
 
 import argparse
@@ -17,7 +22,7 @@ import os
 from pathlib import Path
 import numpy as np
 import pandas as pd
-from sklearn.model_selection import StratifiedShuffleSplit
+from sklearn.model_selection import GroupShuffleSplit
 
 
 def main():
@@ -26,7 +31,7 @@ def main():
     ap.add_argument("--metadata_csv", default="metadata.csv")
     ap.add_argument("--out_json", default="splits.json", help="Output splits file")
     ap.add_argument("--out_labels", default="labels.json", help="Output labels file")
-    ap.add_argument("--val_frac", type=float, default=0.25, help="Val fraction from train (0.25 gives 60/20/20)")
+    ap.add_argument("--val_frac", type=float, default=0.25, help="Fraction of the training experiments used for val")
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
 
@@ -35,7 +40,7 @@ def main():
 
     # Load metadata
     df = pd.read_csv(csv_path)
-    df = df[["site_id", "dataset", "sirna_id"]].copy()
+    df = df[["site_id", "experiment", "dataset", "sirna_id"]].copy()
     df = df.dropna()
 
     # Filter to only train data (we'll split it ourselves)
@@ -48,19 +53,27 @@ def main():
 
     train_df["label"] = train_df["sirna_id"].map(sirna_to_idx)
 
-    # Split train into train/val
+    # Split the training experiments into train/val
     site_ids = train_df["site_id"].tolist()
-    labels = train_df["label"].to_numpy()
-
-    sss = StratifiedShuffleSplit(n_splits=1, test_size=args.val_frac, random_state=args.seed)
-    train_idx, val_idx = next(sss.split(np.zeros_like(labels), labels))
+    experiments = train_df["experiment"].to_numpy()
+    if len(np.unique(experiments)) < 2:
+        raise ValueError("Need at least two training experiments to split train/val by experiment.")
+    gss = GroupShuffleSplit(n_splits=1, test_size=args.val_frac, random_state=args.seed)
+    train_idx, val_idx = next(gss.split(np.zeros(len(site_ids)), groups=experiments))
 
     train_ids = [site_ids[i] for i in train_idx]
     val_ids = [site_ids[i] for i in val_idx]
+
+    # Test rows with an siRNA unseen in train have no class index: drop them
+    seen = test_df["sirna_id"].isin(sirna_to_idx)
+    if (~seen).any():
+        print(f"Dropping {int((~seen).sum())} test images whose siRNA does not occur in train")
+    test_df = test_df[seen].copy()
     test_ids = test_df["site_id"].tolist()
 
-    # Verify no overlap
+    # Verify no overlap (sites and experiments)
     assert set(train_ids).isdisjoint(val_ids)
+    assert set(experiments[train_idx]).isdisjoint(experiments[val_idx])
 
     # Save splits
     splits_out = {"train": train_ids, "val": val_ids, "test": test_ids}
@@ -68,12 +81,10 @@ def main():
     with open(splits_path, "w", encoding="utf-8") as f:
         json.dump(splits_out, f, indent=2)
 
-    # Save labels (only for train and val, test might have different labels)
-    labels_dict = dict(zip(train_df["site_id"], train_df["label"]))
-    # Add test labels if they exist in mapping
-    test_df["label"] = test_df["sirna_id"].map(lambda x: sirna_to_idx.get(x, -1))
-    test_labels = dict(zip(test_df["site_id"], test_df["label"]))
-    labels_dict.update(test_labels)
+    # Save labels
+    labels_dict = {k: int(v) for k, v in zip(train_df["site_id"], train_df["label"])}
+    test_df["label"] = test_df["sirna_id"].map(sirna_to_idx)
+    labels_dict.update({k: int(v) for k, v in zip(test_df["site_id"], test_df["label"])})
 
     labels_path = root / args.out_labels
     with open(labels_path, "w", encoding="utf-8") as f:
@@ -88,8 +99,8 @@ def main():
     print(f"Wrote {splits_path}")
     print(f"Wrote {labels_path}")
     print(f"Wrote {class_map_path}")
-    print(f"train: {len(train_ids)} images")
-    print(f"val:   {len(val_ids)} images")
+    print(f"train: {len(train_ids)} images, experiments {sorted(set(experiments[train_idx]))}")
+    print(f"val:   {len(val_ids)} images, experiments {sorted(set(experiments[val_idx]))}")
     print(f"test:  {len(test_ids)} images")
     print(f"Number of classes: {len(sirna_to_idx)}")
 

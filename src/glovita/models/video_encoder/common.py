@@ -5,6 +5,8 @@ import inspect
 import torch
 import torch.nn as nn
 
+from glovita.models.img_encoder.common import replace_first_conv
+
 
 def filter_supported_kwargs(fn, kwargs: dict) -> dict:
     signature = inspect.signature(fn)
@@ -15,36 +17,8 @@ def filter_supported_kwargs(fn, kwargs: dict) -> dict:
 
 
 def replace_first_conv3d(module: nn.Module, input_channels: int) -> bool:
-    for name, child in module.named_children():
-        if isinstance(child, nn.Conv3d):
-            if child.in_channels != 3:
-                return False
-            new_conv = nn.Conv3d(
-                in_channels=input_channels,
-                out_channels=child.out_channels,
-                kernel_size=child.kernel_size,
-                stride=child.stride,
-                padding=child.padding,
-                dilation=child.dilation,
-                groups=child.groups,
-                bias=child.bias is not None,
-                padding_mode=child.padding_mode,
-            )
-            with torch.no_grad():
-                if input_channels == 1:
-                    new_conv.weight.copy_(child.weight.mean(dim=1, keepdim=True))
-                elif input_channels > 3:
-                    new_conv.weight.zero_()
-                    new_conv.weight[:, :3].copy_(child.weight)
-                else:
-                    new_conv.weight[:, :input_channels].copy_(child.weight[:, :input_channels])
-                if child.bias is not None:
-                    new_conv.bias.copy_(child.bias)
-            setattr(module, name, new_conv)
-            return True
-        if replace_first_conv3d(child, input_channels):
-            return True
-    return False
+    """Adapt the first Conv3d (3 RGB inputs) to `input_channels` with timm's adapt_input_conv rule."""
+    return replace_first_conv(module, input_channels, (nn.Conv3d,), 3)
 
 
 def infer_linear_dim(module: nn.Module) -> int | None:
@@ -79,25 +53,69 @@ def _set_module_by_path(root: nn.Module, dotted_path: str, module: nn.Module) ->
         setattr(parent, last, module)
 
 
+_OUTPUT_ACTIVATIONS = (nn.Softmax, nn.Sigmoid, nn.LogSoftmax)
+
+
 def strip_last_linear(backbone: nn.Module) -> int:
-    last_path = None
-    last_dim = None
-    for name, module in backbone.named_modules():
-        if isinstance(module, nn.Linear):
-            last_path = name
-            last_dim = int(module.in_features)
-    if last_path is None or last_dim is None:
-        raise RuntimeError(
-            f"Could not find a linear classifier head on {backbone.__class__.__name__}."
-        )
-    _set_module_by_path(backbone, last_path, nn.Identity())
-    return last_dim
+    """Remove the final classification layer and return the dim of the features it received.
+
+    The last Linear becomes an Identity; an output activation of the head that owns it (e.g. the
+    Softmax of pytorchvideo's X3D/ResNet heads, applied in eval mode) is removed too, so the features
+    are not turned into probabilities. Pooling and dropout of the head are kept. Without a Linear, a
+    final 1x1x1 Conv3d classifier (torchvision S3D) is replaced instead.
+    """
+    named = list(backbone.named_modules())
+    linears = [(name, module) for name, module in named if isinstance(module, nn.Linear)]
+    if linears:
+        path, last = linears[-1]
+        dim = int(last.in_features)
+    else:
+        convs = [
+            (name, module)
+            for name, module in named
+            if isinstance(module, nn.Conv3d) and tuple(module.kernel_size) == (1, 1, 1) and name.split(".")[0] in ("classifier", "head", "fc")
+        ]
+        if not convs:
+            raise RuntimeError(
+                f"Could not find a linear classifier head on {backbone.__class__.__name__}."
+            )
+        path, last = convs[-1]
+        dim = int(last.in_channels)
+    _set_module_by_path(backbone, path, nn.Identity())
+    parent_path = path.rpartition(".")[0]
+    parent = backbone.get_submodule(parent_path) if parent_path else backbone
+    if isinstance(getattr(parent, "activation", None), _OUTPUT_ACTIVATIONS):
+        parent.activation = None
+    return dim
 
 
 def default_intermediate_names(model: nn.Module) -> list[str]:
     if all(hasattr(model, name) for name in ("stem", "layer1", "layer2", "layer3", "layer4")):
         return ["stem", "layer1", "layer2", "layer3", "layer4"]
     return []
+
+
+def stage_channels(model: nn.Module, module_names: list[str]) -> dict[str, int]:
+    """Output channels of the named stages: those of the last normalisation or convolution layer inside each."""
+    channels: dict[str, int] = {}
+    module_map = dict(model.named_modules())
+    missing = [name for name in module_names if name not in module_map]
+    if missing:
+        candidates = [name for name, _ in model.named_modules() if name and name.count(".") <= 1][:40]
+        raise ValueError(
+            f"Requested intermediate modules {missing} are not present on {model.__class__.__name__}; "
+            f"set intermediate_names to module names such as {candidates}."
+        )
+    for name in module_names:
+        found = None
+        for module in module_map[name].modules():
+            if isinstance(module, (nn.modules.batchnorm._NormBase, nn.GroupNorm, nn.LayerNorm)):
+                found = getattr(module, "num_features", None) or getattr(module, "num_channels", None)
+            elif isinstance(module, (nn.Conv1d, nn.Conv2d, nn.Conv3d)):
+                found = module.out_channels
+        if found is not None:
+            channels[name] = int(found)
+    return channels
 
 
 def capture_named_intermediates(

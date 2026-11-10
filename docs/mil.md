@@ -135,6 +135,15 @@ Important detail:
 
 - the top-k branch is auxiliary
 - it does not replace the main bag prediction
+- both auxiliary losses are only computed while training (the top-k branch adds
+  random noise and Gumbel noise to the top-k selection), so validation losses
+  are deterministic
+- the instance loss accepts class indices (multiclass) and multi-hot targets
+  (multilabel): with multi-hot targets every positive class of a bag is an
+  in-class branch
+- `attn_drop` drops instances only from the attention pooling of the bag; the
+  instance selection of the instance loss, the top-k branch and the attention
+  returned by `attention_only` / `forward_with_attn` use the undropped attention
 
 ## Example Training Command
 
@@ -179,14 +188,23 @@ glovita_train \
 ## 3D Bags from Volumes
 
 `glovita_extract_bags` ([extract_bags.py](../src/glovita/cli/extract_bags.py))
-turns a `generic_3d_dataset` into MIL bags with a frozen nnFoundation encoder:
+turns a `generic_3d_dataset` into MIL bags with a frozen 3D encoder (an
+nnFoundation checkpoint by default; `encoder:residual_encoder_config` or
+`encoder:primus_encoder_config` with `--encoder_weights` for other encoders, which
+`glovita_explain` cannot re-encode):
 
-- each volume is tiled with sliding-window patches of the encoder input shape
-  (`--overlap`, default 0.5; volumes smaller than a patch are padded)
-- patches with less than `--min_foreground_fraction` body voxels (above
-  `--foreground_hu`, converted with `zscore_mean` / `zscore_std` from
-  `cases.csv`) are skipped
+- each volume is covered with sliding-window patches of the encoder input shape
+  (`--overlap`, default 0.5; as in nnU-Net, the last patch ends at the border, so
+  0 means no planned overlap rather than an exact tiling; volumes smaller than a
+  patch are padded)
+- foreground filtering is off by default. `--foreground_threshold` (stored
+  intensity units, first channel) or, for CT, `--foreground_hu` (converted with
+  `zscore_mean` / `zscore_std` from `cases.csv`, else taken as HU) together with
+  `--min_foreground_fraction` skip patches with too little foreground
 - one pooled encoder feature per patch, one bag per case
+- labels are read from `--labels_file` (default `labels.json`; one-hot lists are
+  turned into class indices, multilabel lists kept, per `dataset.json`'s subtask
+  or `--subtask`) and folds from `--split_file`
 
 Output:
 
@@ -203,13 +221,16 @@ The HDF5 files use the variable-size bag layout plus `case_ids`, `coords`
 instance geometry (`instance_size`, `image_axes`, `images_dir`, `data_root_dir`) that
 [explain.md](explain.md) uses to place the instances on the images.
 
-Extraction can be sharded over several GPUs or jobs; merge once all shards are done:
+Extraction can be sharded over several GPUs or jobs (`--shard_id` must be below
+`--num_shards`); merge once all shards are done. The merge refuses shards that were
+extracted with different settings.
 
 ```bash
 glovita_extract_bags \
   --data_root_dir /path/to/PANORAMA_1mm \
   --output_dir /path/to/features/nnFoundationViT_192_ov50 \
   --encoder.checkpoint_path /path/to/nnFoundationViT/checkpoint_final.pth \
+  --foreground_hu -500 \
   --stage extract --num_shards 4 --shard_id 0 --batch_size 4
 
 glovita_extract_bags --stage merge \
@@ -219,11 +240,13 @@ glovita_extract_bags --stage merge \
 ```
 
 Train one fold with `--data.train_features_file fold_<k>/train.h5`,
-`--data.val_features_file fold_<k>/val.h5` and `--data.test_features_file test.h5`,
-and pass `--data.fold <k>`: feature files ignore it, but it names the run directory
-(`exp_dir/precomputed_features/<group>/<k>`) and adds a `fold_<k>` logger tag.
-Without it every fold runs as fold `0`; a run whose directory is already taken
-logs to a fresh `<fold>_<time>_<id>` sibling instead of overwriting it.
+`--data.val_features_file fold_<k>/val.h5`, `--data.test_features_file test.h5`
+and `--data.fold <k>` (it names the run directory
+`exp_dir/precomputed_features/<group>/<k>` and adds a `fold_<k>` logger tag). To
+train all folds in one command, put `{fold}` in the paths
+(`--data.train_features_file 'fold_{fold}/train.h5'`, same for val) and pass
+`--training.cv_folds 5`. A run whose directory is already taken logs to a fresh
+`<fold>_<time>_<id>` sibling instead of overwriting it.
 
 Evaluate the last checkpoints of all folds on their own validation data, without
 touching the test file, or on the test set with a fold ensemble:
@@ -260,6 +283,14 @@ encoder type `curia`, Hugging Face `raidium/curia-2`, gated, research-only licen
   (`coords` is the slice index)
 
 Point `--encoder.type` at a local copy of the model to avoid Hub downloads in jobs.
+
+For end-to-end training on images, the `curia` encoder config has
+`normalize` (`zscore` default: every image is z-scored over its channels and
+pixels inside the encoder, as in Curia's preprocessing, without the resize and
+the HU clip; `none`: inputs are already normalised) and `input_channels`
+(default unset: any channel count, multi-channel images such as RGB are averaged
+into Curia's single channel; an explicit value adapts the patch embedding to that
+many channels).
 Merging another feature set needs no re-extraction:
 
 ```bash

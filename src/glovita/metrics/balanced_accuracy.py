@@ -13,9 +13,10 @@ class BalancedAccuracy(Metric):
         **kwargs,
     ):
         assert task in {
+            "binary",
             "multiclass",
             "multilabel",
-        }, "Only 'multiclass' and 'multilabel' tasks are supported."
+        }, "Only 'binary', 'multiclass' and 'multilabel' tasks are supported."
         super().__init__(dist_sync_on_step=dist_sync_on_step, **kwargs)
 
         self.num_classes = num_classes
@@ -30,7 +31,14 @@ class BalancedAccuracy(Metric):
     def update(self, preds: torch.Tensor, target: torch.Tensor):
 
         target = target.to(torch.long)
-        if self.task == "multilabel":
+        if self.task == "binary":
+            # (TPR + TNR) / 2 of the positive class is the balanced accuracy of the two classes
+            if preds.is_floating_point():
+                if preds.max() > 1.0 or preds.min() < 0.0:
+                    preds = torch.sigmoid(preds)
+                preds = (preds >= self.threshold).long()
+            stats = stat_scores(preds=preds.flatten(), target=target.flatten(), task="binary")
+        elif self.task == "multilabel":
 
             # Auto-detect logits vs probs
             if preds.max() > 1.0 or preds.min() < 0.0:

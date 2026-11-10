@@ -14,7 +14,7 @@ class TimmEncoderConfig(BaseModel):
     """Image encoder from the `timm` model zoo."""
 
     encoder_type: Literal["timm"] = "timm"
-    type: str = Field(default="vit_base_patch16_224", description="timm model name passed to timm.create_model.")
+    type: str = Field(default="vit_base_patch16_224", description="timm model name passed to timm.create_model. Token models (ViT, DeiT, ...) return their tokens for feature_aggregation_method; all others (CNNs, Swin, ViTs with an attention-pool/fc_norm head) return their pretrained pooled pre-logits features.")
     pretrained: bool = Field(default=True, description="Load pretrained weights from timm when available.")
     input_channels: int = Field(default=3, description="Number of input image channels.")
     model_kwargs: dict[str, JsonValue] = Field(default_factory=dict, description="Extra timm.create_model kwargs for architecture-specific settings.")
@@ -24,9 +24,9 @@ class TransformerEncoderConfig(BaseModel):
     """Image encoder backed by Hugging Face Transformers."""
 
     encoder_type: Literal["transformer"] = "transformer"
-    type: str = Field(default="facebook/vit-mae-base", description="Transformers model identifier.")
+    type: str = Field(default="google/vit-base-patch16-224-in21k", description="Transformers model identifier. Random patch masking (ViT-MAE mask_ratio) is switched off.")
     pretrained: bool = Field(default=True, description="Load pretrained weights from Hugging Face.")
-    input_channels: int = Field(default=3, description="Number of input image channels.")
+    input_channels: int = Field(default=3, description="Number of input image channels. The pretrained patch embedding is adapted if this differs from the model's channels.")
     model_kwargs: dict[str, JsonValue] = Field(default_factory=dict, description="Extra model-construction kwargs for this encoder family.")
 
 
@@ -37,8 +37,8 @@ class TorchvisionEncoderConfig(BaseModel):
     type: str = Field(default="convnext_tiny", description="torchvision model name.")
     pretrained: bool = Field(default=True, description="Load pretrained torchvision weights when available.")
     input_channels: int = Field(default=3, description="Number of input image channels.")
-    dropout: float | None = Field(default=None, ge=0.0, lt=1.0, description="Optional classifier/head dropout passed to supported torchvision models.")
-    stochastic_depth_prob: float | None = Field(default=None, ge=0.0, lt=1.0, description="Optional stochastic depth probability for supported models.")
+    dropout: float | None = Field(default=None, ge=0.0, lt=1.0, description="Optional `dropout` argument of the torchvision model class (dropout before the classifier for EfficientNet/MobileNet/VGG/AlexNet/SqueezeNet, inside the blocks for ViT/Swin). Models without it raise; use the head's dropout instead.")
+    stochastic_depth_prob: float | None = Field(default=None, ge=0.0, lt=1.0, description="Optional stochastic depth probability for models that support it (EfficientNet, ConvNeXt, Swin, MaxViT, ...); others raise.")
     model_kwargs: dict[str, JsonValue] = Field(default_factory=dict, description="Extra torchvision model kwargs for architecture-specific settings.")
 
 
@@ -75,7 +75,7 @@ class Dinov2EncoderConfig(BaseModel):
     type: str = Field(default="dinov2_vitb14", description="DINOv2 model identifier.")
     pretrained: bool = Field(default=True, description="Load the default DINOv2 pretrained weights.")
     weight_dir: Path | None = Field(default=None, description="Optional local directory containing <type>.pth to override the default weights.")
-    input_channels: int = Field(default=3, description="Number of input image channels.")
+    input_channels: int = Field(default=3, description="Number of input image channels. The pretrained RGB patch embedding is adapted if this differs from 3.")
 
 
 class Dinov3EncoderConfig(BaseModel):
@@ -85,7 +85,7 @@ class Dinov3EncoderConfig(BaseModel):
     type: str = Field(default="dinov3_vitb16", description="DINOv3 model identifier.")
     pretrained: bool = Field(default=True, description="Load the default DINOv3 pretrained weights.")
     weight_dir: Path | None = Field(default=None, description="Optional local directory containing <type>.pth to override the default weights.")
-    input_channels: int = Field(default=3, description="Number of input image channels.")
+    input_channels: int = Field(default=3, description="Number of input image channels. The pretrained RGB patch embedding is adapted if this differs from 3.")
 
 
 class CuriaEncoderConfig(BaseModel):
@@ -94,8 +94,9 @@ class CuriaEncoderConfig(BaseModel):
     encoder_type: Literal["curia"] = "curia"
     type: str = Field(default="raidium/curia-2", description="Hugging Face model id (gated) or local directory with config.json and model.safetensors.")
     pretrained: bool = Field(default=True, description="Load the pretrained weights. If False, only the architecture is taken from the config.")
-    input_channels: int = Field(default=1, description="Number of input channels. The 1-channel patch embedding is spread over all channels if this is larger.")
+    input_channels: int | None = Field(default=None, description="None accepts any channel count: multi-channel images (e.g. RGB) are averaged into Curia's single channel. An explicit value adapts the 1-channel patch embedding to that many channels (spread evenly, trainable per channel).")
     drop_path_rate: float = Field(default=0.0, ge=0.0, lt=1.0, description="Stochastic depth rate for fine-tuning (the checkpoint config stores the pretraining value 0.4).")
+    normalize: Literal["zscore", "none"] = Field(default="zscore", description="zscore: z-score each image over its channels and pixels inside the encoder, as Curia's pretraining preprocessing does per slice. none: inputs are already normalised (e.g. by preprocess_curia_slices).")
 
 
 class ResidualEncoderConfig(BaseModel):
@@ -108,8 +109,8 @@ class ResidualEncoderConfig(BaseModel):
         default_factory=lambda: [32, 64, 128, 256, 320, 320],
         description="Channel width for each encoder stage.",
     )
-    kernel_sizes: list[int] = Field(default_factory=lambda: [3, 3, 3, 3, 3, 3], description="Kernel size for each encoder stage.")
-    strides: list[int] = Field(default_factory=lambda: [1, 2, 2, 2, 2, 2], description="Stride for each encoder stage.")
+    kernel_sizes: list[int | list[int]] = Field(default_factory=lambda: [3, 3, 3, 3, 3, 3], description="Kernel size for each encoder stage: one int (isotropic) or one value per spatial axis, e.g. [[1, 3, 3], [3, 3, 3], ...] for anisotropic volumes.")
+    strides: list[int | list[int]] = Field(default_factory=lambda: [1, 2, 2, 2, 2, 2], description="Stride for each encoder stage: one int or one value per spatial axis, e.g. [[1, 1, 1], [1, 2, 2], ...].")
     n_blocks_per_stage: list[int] = Field(default_factory=lambda: [1, 3, 4, 6, 6, 6], description="Number of residual blocks in each stage.")
     conv_bias: bool = Field(default=True, description="Use bias parameters in convolution layers.")
     norm: Literal["instance", "batch"] = Field(default="instance", description="Normalization layer type.")
@@ -133,7 +134,7 @@ class PrimusEncoderConfig(BaseModel):
     input_shape: tuple[int, int, int] = Field(description="Expected 3D input shape.")
     patch_embed_size: tuple[int, int, int] = Field(default=(8, 8, 8), description="Patch embedding size.")
     drop_path_rate: float = Field(default=0.0, ge=0.0, lt=1.0, description="Stochastic depth rate.")
-    patch_drop_rate: float = Field(default=0.0, ge=0.0, lt=1.0, description="Patch dropout rate.")
+    patch_drop_rate: float = Field(default=0.0, ge=0.0, lt=1.0, description="Patch dropout rate. Only 0 is supported for classification (the encoder raises otherwise).")
 
 
 class nnFoundationEncoderConfig(BaseModel):
@@ -146,7 +147,7 @@ class nnFoundationEncoderConfig(BaseModel):
     checkpoint_path: Path = Field(description="Path to the nnssl pretraining checkpoint containing `nnssl_adaptation_plan` and `network_weights`.")
     pretrained: bool = Field(default=True, description="Load the pretrained encoder weights. If False, only the architecture is taken from the checkpoint.")
     input_channels: int = Field(default=1, description="Number of input channels. Pretrained stem weights are repeated if this exceeds the pretraining channels.")
-    drop_path_rate: float | None = Field(default=None, ge=0.0, lt=1.0, description="Stochastic depth rate for PRIMUS encoders. None uses the value from the checkpoint plan.")
+    drop_path_rate: float | None = Field(default=None, ge=0.0, lt=1.0, description="Stochastic depth rate for PRIMUS encoders. None uses the value from the checkpoint plan, or 0.2 for the PrimusS/B/M/L presets and plans that do not store it.")
     input_shape: tuple[int, int, int] | None = Field(default=None, description="Input patch size. None uses the recommended downstream patch size from the checkpoint plan.")
 
 
@@ -234,7 +235,7 @@ class RegressionHeadConfig(BaseModel):
 
     head_type: Literal["regression"] = "regression"
     dropout: float = Field(default=0.0, ge=0.0, lt=1.0, description="Dropout applied before the regressor.")
-    out_dim: int = Field(default=1, ge=1, description="Number of regression outputs.")
+    out_dim: int | None = Field(default=None, ge=1, description="Number of regression outputs. None uses the number of targets of the data (num_classes); a different value raises.")
 
 
 HeadConfig = Annotated[
@@ -256,5 +257,5 @@ class ModelConfig(BaseModel):
     head: HeadConfig = Field(default_factory=ClassificationHeadConfig, description="Prediction head configuration.")
     feature_aggregation_method: AggregationMethod = Field(
         default="cls_token",
-        description="How token-like encoder features are pooled before the head: cls_token = CLS token only, avg = mean of patch tokens only, sum = sum of patch tokens, mean_all = mean over all tokens including CLS, joint = concatenate CLS token with mean patch token.",
+        description="How token-like encoder features are pooled before the head: cls_token = CLS token only, avg = mean of patch tokens only, sum = sum of patch tokens, mean_all = mean over the CLS token and the patch tokens, joint = concatenate CLS token with mean patch token. Register/distillation tokens are never pooled; cls_token and joint need an encoder with a CLS token. Pooled (non-token) encoder features are used as they are.",
     )

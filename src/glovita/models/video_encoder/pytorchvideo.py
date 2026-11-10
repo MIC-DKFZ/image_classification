@@ -6,6 +6,7 @@ from glovita.models.video_encoder.common import (
     capture_named_intermediates,
     default_intermediate_names,
     replace_first_conv3d,
+    stage_channels,
     strip_last_linear,
 )
 
@@ -35,12 +36,15 @@ class PytorchvideoEncoder(nn.Module):
             )
         self.output_dim = strip_last_linear(self.model)
         self.features_are_tokens = False
+        self.num_prefix_tokens = 0
         self.pathway_mode = self._resolve_pathway_mode(type, pathway_mode)
         self.slowfast_alpha = int(slowfast_alpha)
         self.return_intermediates = bool(return_intermediates)
         self.intermediate_names = list(intermediate_names or [])
         if self.return_intermediates and not self.intermediate_names:
             self.intermediate_names = default_intermediate_names(self.model)
+        # output channels of the intermediate stages, used to size decoder heads
+        self.intermediate_channels = stage_channels(self.model, self.intermediate_names) if self.return_intermediates else {}
 
     @staticmethod
     def _resolve_pathway_mode(model_type: str, pathway_mode: str) -> str:

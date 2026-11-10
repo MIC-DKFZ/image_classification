@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import warnings
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
@@ -77,6 +78,22 @@ class RootConfig(BaseModel):
         resolve_encoder_input_shape(self.data, self.model)
         return self
 
+    @model_validator(mode="after")
+    def _check_task_against_data(self):
+        self.task.check_against_data(
+            getattr(self.data, "task", "Classification"),
+            getattr(self.data, "subtask", None),
+            getattr(self.data, "num_classes", None),
+        )
+        if getattr(self.dataloading, "sampler", "default") == "class_balanced" and "balanced" in (
+            self.task.class_weights, self.task.pos_weight
+        ):
+            warnings.warn(
+                "dataloading.sampler='class_balanced' already balances the classes; balanced loss weights on top "
+                "over-correct towards the rare classes."
+            )
+        return self
+
     @property
     def default_logger_experiment_name(self) -> str:
         """Default experiment/project name derived from the selected dataset."""
@@ -84,10 +101,8 @@ class RootConfig(BaseModel):
 
     @property
     def default_mlflow_tracking_uri(self) -> str:
-        """Default local MLflow file store under the global experiment root."""
-        mlflow_root = (self.exp_dir / "mlflow").resolve()
-        mlflow_root.mkdir(parents=True, exist_ok=True)
-        return mlflow_root.as_uri()
+        """Default local MLflow file store under the global experiment root (created by the MLflow logger when used)."""
+        return (self.exp_dir / "mlflow").resolve().as_uri()
 
     def generate_run_group(self) -> str:
         """Generate a stable per-run default group when the user did not set one."""

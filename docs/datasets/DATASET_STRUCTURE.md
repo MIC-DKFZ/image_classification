@@ -26,7 +26,9 @@ These do not rely on `splits.json`:
 - CIFAR-100
 - ImageNet
 
-They are built through dedicated branches in the dataset factory.
+They are built through dedicated branches in the dataset factory. They have no
+cross-validation folds, and their official validation/test set is used as both
+val and test (stated in their config descriptions).
 
 ### 2. Generic Image Dataset
 
@@ -55,6 +57,36 @@ Supported target types:
 
 It does not currently implement generic multilabel parsing.
 
+JSON/CSV labels may be class indices (`1`, `"1"`, `"1.0"`) or class names
+(`"cat"`). Names map to their position in `data.class_names`, or, without
+`class_names`, to their index among the sorted names found in the labels file.
+Folder labels take the first directory below `images_dir` (below
+`images_dir/<split name>` when the path contains a split folder); the class list
+is discovered from the same resolved paths, and an image that is not inside a
+class directory is an error.
+
+`dataset.case_ids` are the image paths relative to `images_dir`, without
+suffix, with `/` separators (e.g. `cat/cat_001`).
+
+### Image Bit Depth And Channels
+
+All 2D image datasets load images through
+[`glovita.datasets.image_io.load_image`](../../src/glovita/datasets/image_io.py):
+
+- `data.channels rgb` (default): 8-bit RGB PIL images, as the 2D augmentation
+  policies expect. 8-bit images are converted exactly as before; 16-bit and
+  float images are rescaled to [0, 255] (never clipped); greyscale is repeated
+  three times; more than three channels is an error.
+- `data.channels native`: float32 `(H, W, C)` arrays with the stored channels
+  (TIFFs read with `tifffile`, any channel count). The augmentation policy must
+  accept arrays with that many channels (and `mean`/`std` of that length).
+- `data.intensity`: `dtype` (default; integer images scaled from their dtype
+  range to [0, 255], floats unchanged), `minmax` (each image scaled to
+  [0, 255]) or `raw` (stored values, needs `channels native`).
+
+`generic_image_dataset` has `channels`/`intensity` as config fields; the
+split-aware repo datasets accept them through `data.dataset_kwargs`.
+
 This path is implemented in:
 
 - [../../src/glovita/datasets/generic_image_dataset.py](../../src/glovita/datasets/generic_image_dataset.py)
@@ -66,7 +98,9 @@ For preprocessed 3D volumes there is also:
 It reads `num_classes` and `subtask` from a `dataset.json`,
 labels from `labels.json` (one-hot / integer for multiclass, multi-hot for
 multilabel), and accepts a single split or a list of per-fold splits in
-`splits.json`. See [../nnfoundation.md](../nnfoundation.md).
+`splits.json`. Volumes are returned as float32 whatever their stored dtype; a
+channel-less `(X, Y, Z)` volume gets a leading channel axis of size 1. See
+[../nnfoundation.md](../nnfoundation.md).
 
 ### 3. Split-Aware Repo Datasets
 
@@ -77,6 +111,13 @@ Most repo datasets follow a split-aware pattern:
 - usually a `labels.json`
 
 These are built via `_build_generic_split_datasets(...)` in the dataset factory.
+They share `SplitFileImageDataset`
+([../../src/glovita/datasets/split_image_dataset.py](../../src/glovita/datasets/split_image_dataset.py)),
+so split/fold selection, image loading and targets behave the same for all of
+them; each module only defines how a sample id becomes an image path and a
+label. ChestXray14 is multilabel: `labels.json` holds multi-hot lists over its
+14 findings ("No Finding" = all zeros), as written by
+`glovita.datasets.helpers.chestxray14_split`.
 
 ## Generic Image Dataset Layouts
 
@@ -156,39 +197,41 @@ Important points:
 
 If `test` is missing:
 
-- the dataset factory reuses the validation dataset as the test dataset
+- the test dataset and test loader are `None` (the validation set is never
+  silently reused as test data); tools that need a test split fail with a clear
+  error or skip it
 
-That is what currently happens for some datasets with only train/val style
-splits.
+## Cross-Validation Folds
 
-## Fold-Aware Datasets
+`data.fold` is honoured by every dataset (rules in
+[../../src/glovita/datasets/splits.py](../../src/glovita/datasets/splits.py)).
+`glovita_train` sets it to `0..cv_folds-1` when `training.cv_folds > 1`.
+A split file may contain:
 
-The framework already supports passing a fold identifier through:
+- a single split (`{"train": [...], "val": [...], "test": [...]}`): one fold
+  named `0`; `data.fold` unset or `0` selects it, any other fold is an error
+- a list of per-fold splits, `data.fold` is the list index:
 
-- `data.fold`
+```json
+[
+  {"train": ["a", "b"], "val": ["c"], "test": ["d"]},
+  {"train": ["b", "c"], "val": ["a"], "test": ["d"]}
+]
+```
 
-For fold-aware datasets, `splits.json` may also contain numeric string
-keys, for example:
+- a dict of per-fold splits, `data.fold` is the key:
 
 ```json
 {
-  "0": ["sample_a", "sample_b"],
-  "1": ["sample_c", "sample_d"]
+  "0": {"train": ["a", "b"], "val": ["c"]},
+  "1": {"train": ["b", "c"], "val": ["a"]}
 }
 ```
 
-Important design point:
-
-- the framework passes the fold value through
-- the dataset implementation defines what that fold means
-- the framework does not impose a universal fold interpretation
-
-This is deliberate. Different datasets may need:
-
-- precomputed folds
-- patient-level folds
-- site-level folds
-- custom train/val definitions per fold
+With several folds, `data.fold` must be set (a file with exactly one fold also
+works without it); negative, out-of-range or unknown folds are errors.
+Datasets without folds (CIFAR, ImageNet, `split_source=subdirs`, precomputed
+feature files without `{fold}` in their paths) reject any fold other than `0`.
 
 ## labels.json / labels.csv
 
@@ -235,16 +278,28 @@ The generic path in [factory.py](../../src/glovita/datasets/factory.py) does the
    - `split="train"`
    - `split="val"`
    - optionally `split="test"`
-3. pass `split_file="splits.json"` by default
-4. check whether a `test` split actually exists
-5. build dataloaders
+   - `fold=data.fold`
+3. pass `split_file="splits.json"` unless `data.dataset_kwargs.split_file` is set
+4. check whether a `test` split exists in the selected fold (else test is `None`)
+5. check the labels of all splits against `data.num_classes`
+   (multiclass: indices in `0..num_classes-1`, `0/1` for `num_classes=1`;
+   multilabel: multi-hot rows of length `num_classes`)
+6. optionally subsample the training set (`data.data_fraction`, default: full
+   data); the subset is stratified by class when the labels are single class
+   indices with at least two samples per class, otherwise drawn at random with
+   a warning, and keeps at least one sample
+7. build dataloaders; `dataloading.sampler class_balanced` draws training
+   samples with replacement weighted by inverse class frequency (multilabel:
+   frequency of the sample's rarest positive label, samples without positives
+   form their own group; not available for regression)
 
 So the dataset class contract is simple:
 
 - accept `split`
 - accept `transform`
-- usually accept `split_file`
-- interpret the split keys for that dataset
+- accept `split_file` and `fold`
+- expose `.labels` as a numpy array (class indices, multi-hot rows, or floats
+  for regression)
 
 ## Adding A New Dataset
 
@@ -289,9 +344,9 @@ Example:
 
 ```bash
 glovita_train \
-  --data.dataset your_dataset \
-  --data.data_root_dir /data/YourDataset \
-  --data.dataset_kwargs.some_flag true
+  data:<your_dataset_config> --data.data_root_dir /data/YourDataset \
+  --data.dataset_kwargs '{"some_flag": true}' \
+  model.encoder:timm_encoder_config model.head:classification_head_config
 ```
 
 This is the same escape-hatch design used elsewhere in the project:

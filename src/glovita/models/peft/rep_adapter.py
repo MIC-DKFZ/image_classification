@@ -1,79 +1,18 @@
 import math
 import torch
 import torch.nn as nn
-from glovita.models.peft.arch import backbone_arch_name
 
-
-MODEL_TO_ARCH_MAPPING = {
-    "VisionTransformer": "VisionTransformer",
-    "DinoVisionTransformer": "DinoVisionTransformer",
-    "DINOv3ViTModel": "DINOv3ViTModel",
-    "ViTModel": "ViTModel",
-    "ViTMAEModel": "ViTModel",
-    "Primus": "Primus",
-}
-
-BLOCK_MARKERS = {
-    "VisionTransformer":     ["norm1", "attn", "norm2", "mlp"],
-    "DinoVisionTransformer": ["norm1", "attn", "norm2", "mlp"],
-    "DINOv3ViTModel":        ["norm1", "attention", "norm2", "mlp"],
-    "ViTModel":              ["layernorm_before", "attention", "layernorm_after", "intermediate"],
-    "Primus":                ["norm1", "attn", "norm2", "mlp"],
-}
-
-# (dot-path within block, attr name to store RepAdapterModule on the block)
-REPA_TARGETS = {
-    "VisionTransformer": [
-        ("attn.qkv",  "repa_qkv"),   # fused Q,K,V
-        ("attn.proj", "repa_proj"),
-        ("mlp.fc1",   "repa_fc1"),
-        ("mlp.fc2",   "repa_fc2"),
-    ],
-    "DinoVisionTransformer": [
-        ("attn.qkv",  "repa_qkv"),   # fused Q,K,V
-        ("attn.proj", "repa_proj"),
-        ("mlp.fc1",   "repa_fc1"),
-        ("mlp.fc2",   "repa_fc2"),
-    ],
-    "DINOv3ViTModel": [
-        ("attention.q_proj", "repa_q"),
-        ("attention.k_proj", "repa_k"),
-        ("attention.v_proj", "repa_v"),
-        ("attention.o_proj", "repa_proj"),
-        ("mlp.up_proj",      "repa_fc1"),
-        ("mlp.down_proj",    "repa_fc2"),
-    ],
-    "ViTModel": [
-        ("attention.attention.query", "repa_q"),
-        ("attention.attention.key",   "repa_k"),
-        ("attention.attention.value", "repa_v"),
-        ("attention.output.dense",    "repa_proj"),
-        ("intermediate.dense",        "repa_fc1"),
-        ("output.dense",              "repa_fc2"),
-    ],
-    "Primus": [
-        ("attn.q_proj", "repa_q"),
-        ("attn.k_proj", "repa_k"),
-        ("attn.v_proj", "repa_v"),
-        ("attn.proj",   "repa_proj"),
-        ("mlp.fc1_g",   "repa_fc1_g"),
-        ("mlp.fc1_x",   "repa_fc1_x"),
-        ("mlp.fc2",     "repa_fc2"),
-    ],
-}
+from glovita.models.peft.arch import freeze_backbone, get_module, require_blocks, unfreeze_head
 
 
 class RepAdapterModule(nn.Module):
     """
-    Purely linear bottleneck: down → GroupNorm → up → learnable scale.
+    Bottleneck without activation: down → GroupNorm → up → learnable scale.
 
-    No activation is used intentionally: keeping the adapter linear makes
-    it structurally reparameterizable — at inference the GroupNorm statistics
-    can be absorbed into the linear weights and the whole adapter folded into
-    the original weight matrix (W_merged = W₀ + scale · W_up W_down_reparam).
-
-    GroupNorm normalises the bottleneck features across channel groups,
-    stabilising training without introducing batch-size dependency (unlike BN).
+    GroupNorm over the [B, bottleneck, tokens] layout normalises every channel group over the
+    channels *and all tokens of the sample*, so the adapter output depends on the whole token
+    sequence. It is therefore NOT re-parameterisable into the adapted linear layer (unlike the
+    official RepAdapter, whose adapter is purely linear); it is kept as a parallel adapter.
     """
 
     def __init__(self, d_in: int, d_out: int, bottleneck: int, groups: int = 2, scale_init: float = 1e-3):
@@ -102,20 +41,19 @@ class RepAdapterModule(nn.Module):
 
 class RepAdapter:
     """
-    RepAdapter (arXiv 2302.08106, 2023): structurally reparameterizable adapter.
+    Parallel bottleneck adapter inspired by RepAdapter (arXiv 2302.08106).
 
-    A purely linear bottleneck (down → GroupNorm → up) is added in parallel
-    to each target linear layer via a forward post-hook:
+    A bottleneck (down → GroupNorm → up, learnable scale, zero-initialised up-projection) is
+    added in parallel to every linear layer of the attention (q/k/v or qkv, output projection)
+    and the MLP of each transformer block, via a forward post-hook:
 
         output = W₀ · x  +  scale · up(GN(down(x)))
 
-    Because no activation is used, the full adapter path is linear after
-    GroupNorm statistics are absorbed into the weights. This allows merging
-    the adapter into W₀ at inference with zero runtime overhead:
-
-        W_merged = W₀ + scale · W_up · W_down_reparam
-
-    where W_down_reparam absorbs the GroupNorm affine transform.
+    Differences from the official RepAdapter: the official adapter is a purely linear,
+    group-wise bottleneck placed sequentially before the attention and the MLP, which can be
+    merged into the following linear layer after training. Here the GroupNorm normalises over
+    the tokens of each sample, so the adapter is data-dependent and cannot be merged (no
+    zero-overhead inference); it also adapts every linear layer rather than two per block.
 
     Paper: https://arxiv.org/abs/2302.08106
     """
@@ -127,19 +65,17 @@ class RepAdapter:
         repadapter_scale_init: float = 1e-3,
         *args, **kwargs,
     ):
-        attach_repadapters_with_hooks(
+        adapters = attach_repadapters_with_hooks(
             self.model,
             bottleneck=repadapter_bottleneck,
             groups=repadapter_groups,
             scale_init=repadapter_scale_init,
         )
-
-        for param in self.model.parameters():
-            param.requires_grad = False
-
-        for name, param in self.model.named_parameters():
-            if any(sub in name for sub in ["head", "classifier", "cls_head", "repa_"]):
+        freeze_backbone(self)
+        for adapter in adapters:
+            for param in adapter.parameters():
                 param.requires_grad = True
+        unfreeze_head(self)
 
 
 def attach_repadapters_with_hooks(
@@ -147,30 +83,13 @@ def attach_repadapters_with_hooks(
     bottleneck: int,
     groups: int,
     scale_init: float,
-):
-    target_arch = MODEL_TO_ARCH_MAPPING[backbone_arch_name(model)]
-    block_markers = BLOCK_MARKERS[target_arch]
-    repa_targets = REPA_TARGETS[target_arch]
-
-    hooked = []
-
-    for blk in model.modules():
-        if not all(hasattr(blk, m) for m in block_markers):
-            continue
-
-        for dot_path, attr_name in repa_targets:
-            try:
-                submod = _get_module(blk, dot_path)
-            except (AttributeError, KeyError):
-                continue
-
-            if not isinstance(submod, nn.Linear):
-                continue
-
-            d_in  = submod.weight.shape[1]   # input features of the linear layer
-            d_out = submod.weight.shape[0]   # output features of the linear layer
-            adapter = RepAdapterModule(d_in, d_out, bottleneck, groups, scale_init)
-            setattr(blk, attr_name, adapter)   # registers in blk._modules
+) -> list[RepAdapterModule]:
+    adapters = []
+    for _, blk, layout in require_blocks(model, "rep_adapter"):
+        for key, path in layout.sublayers(include_norms=False):
+            submod = get_module(blk, path)
+            adapter = RepAdapterModule(submod.in_features, submod.out_features, bottleneck, groups, scale_init)
+            setattr(blk, f"repa_{key}", adapter)   # registers in blk._modules
 
             def _make_hook(adp):
                 def hook(mod, inputs, output):
@@ -180,19 +99,5 @@ def attach_repadapters_with_hooks(
                 return hook
 
             submod.register_forward_hook(_make_hook(adapter))
-
-        hooked.append(blk)
-
-    if not hooked:
-        raise RuntimeError("RepAdapter: no transformer blocks found in model.")
-
-
-def _get_module(module: nn.Module, name: str) -> nn.Module:
-    """Traverse a module hierarchy by dot-separated name and return the submodule."""
-    current = module
-    for attr in name.split("."):
-        if attr in current._modules:
-            current = current._modules[attr]
-        else:
-            current = getattr(current, attr)
-    return current
+            adapters.append(adapter)
+    return adapters

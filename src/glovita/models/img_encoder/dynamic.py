@@ -68,8 +68,8 @@ class ResidualEncoder(nn.Module):
         input_channels: int,
         spatial_dim: int,
         features_per_stage: list[int],
-        kernel_sizes: list[int],
-        strides: list[int],
+        kernel_sizes: list[int | list[int]],
+        strides: list[int | list[int]],
         n_blocks_per_stage: list[int],
         conv_bias: bool,
         norm: Literal["instance", "batch"],
@@ -105,6 +105,13 @@ class ResidualEncoder(nn.Module):
                 "features_per_stage and n_blocks_per_stage must have the same length."
             )
 
+        for name, values in (("kernel_sizes", kernel_sizes), ("strides", strides)):
+            for value in values:
+                if isinstance(value, (list, tuple)) and len(value) != spatial_dim:
+                    raise ValueError(
+                        f"Per-axis {name} entries need {spatial_dim} values (spatial_dim={spatial_dim}), got {list(value)}."
+                    )
+
         conv_op = _get_conv_op(spatial_dim)
         norm_op = _get_norm_op(spatial_dim, norm)
         nonlin, nonlin_kwargs = _get_nonlin(nonlinearity)
@@ -139,6 +146,7 @@ class ResidualEncoder(nn.Module):
         )
         self.output_dim = int(features_per_stage[-1])
         self.features_are_tokens = False
+        self.num_prefix_tokens = 0
 
     def forward_features(self, x: torch.Tensor) -> torch.Tensor:
         features = self.model(x)
@@ -162,6 +170,11 @@ class PrimusEncoder(nn.Module):
         patch_drop_rate: float,
     ):
         super().__init__()
+        if patch_drop_rate > 0:
+            # the pooling below assumes the full token grid; PRIMUS patch dropout removes tokens
+            raise ValueError(
+                "PrimusEncoder does not support patch_drop_rate > 0 for classification; use drop_path_rate for regularisation."
+            )
         from dynamic_network_architectures.architectures.primus import (
             PrimusB,
             PrimusL,
@@ -185,6 +198,7 @@ class PrimusEncoder(nn.Module):
         )
         self.output_dim = _PRIMUS_EMBED_DIMS[variant]
         self.features_are_tokens = False
+        self.num_prefix_tokens = 0
 
     def forward_features(self, x: torch.Tensor) -> torch.Tensor:
         return primus_forward_features(self.model, x)

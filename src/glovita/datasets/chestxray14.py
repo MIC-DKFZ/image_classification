@@ -1,109 +1,49 @@
-
-
-import json
-import os
-from pathlib import Path
-
-import numpy as np
 import torch
-from PIL import Image
-from torch.utils.data import Dataset
+
+from glovita.datasets.split_image_dataset import SplitFileImageDataset
 
 
+FINDINGS = (
+    "Atelectasis",
+    "Cardiomegaly",
+    "Consolidation",
+    "Edema",
+    "Effusion",
+    "Emphysema",
+    "Fibrosis",
+    "Hernia",
+    "Infiltration",
+    "Mass",
+    "Nodule",
+    "Pleural_Thickening",
+    "Pneumonia",
+    "Pneumothorax",
+)
 
-class ChestXray14Data(Dataset):
-    def __init__(
-        self,
-        root,
-        split,
-        transform=None,
-        images_dir="images",
-        split_file="splits.json",
-        labels_file="labels.json",
-        allowed_exts=(".png", ".jpg", ".jpeg"),
-        strict=True,
-    ):
-        """
-        ChestXray14 dataset loader.
 
-        Folder layout:
-            root/
-              images/
-                00000001_000.png
-                00000001_001.png
-                ...
-              labels.json       {"00000001_000.png": 0, ...}
-              splits.json       {"train":[...], "val":[...], "test":[...]}
+class ChestXray14Data(SplitFileImageDataset):
+    """ChestXray14 (NIH) multilabel loader: 14 findings, "No Finding" is all zeros.
 
-        Args:
-            split: "train" | "val" | "test"
-            transform: optional callable
-            strict: if True, raise on missing labels/files; else skip them.
-        """
-        super().__init__()
-        self.root = Path(root)
-        self.split = split
-        self.transform = transform
-        self.img_dir = self.root / images_dir
-        self.allowed_exts = tuple(e.lower() for e in allowed_exts)
-        self.strict = strict
+    Folder layout (written by helpers/chestxray14_split.py):
+        root/
+          images/
+            00000001_000.png
+            ...
+          labels.json       {"00000001_000.png": [0, 1, 0, ...], ...}   multi-hot over FINDINGS
+          splits.json       {"train":[...], "val":[...], "test":[...]}  patient-disjoint
 
-        split_path = self.root / split_file
-        labels_path = self.root / labels_file
+    Targets are int64 multi-hot tensors of length 14 (the trainer casts them to float for BCE).
+    """
 
-        # Load split ids
-        with open(split_path, "r", encoding="utf-8") as f:
-            splits = json.load(f)
+    multilabel = True
 
-        if split not in splits:
-            raise ValueError(f"Split '{split}' not in {split_path}. Keys: {list(splits.keys())}")
-
-        self.img_files = [str(x) for x in splits[split]]
-
-        # Load labels
-        with open(labels_path, "r", encoding="utf-8") as f:
-            label_map = json.load(f)
-
-        # Build final file list + labels
-        kept_files = []
-        kept_labels = []
-
-        for img_id in self.img_files:
-            if img_id not in label_map:
-                if self.strict:
-                    raise KeyError(f"Missing label for image id '{img_id}' in {labels_path}")
-                continue
-
-            path = self.img_dir / img_id
-            if not path.exists() or not path.is_file():
-                if self.strict:
-                    raise FileNotFoundError(f"Missing image for id '{img_id}' at {path}")
-                continue
-
-            kept_files.append(path)
-            kept_labels.append(label_map[img_id])
-
-        self.img_paths = kept_files
-        self.labels = np.asarray(kept_labels, dtype=np.int64)
-
-    def __getitem__(self, idx):
-        img_path = self.img_paths[idx]
-        y = int(self.labels[idx])
-
-        img = Image.open(img_path).convert("RGB")
-
-        if self.transform:
-            # Transform expects PIL Image or numpy array
-            img = self.transform(img)
-        else:
-            # No transform - convert to tensor manually
-            img_np = np.ascontiguousarray(np.array(img), dtype=np.uint8)
-            img = torch.from_numpy(img_np).permute(2, 0, 1).contiguous().float()
-
-        return img, y
-
-    def __len__(self):
-        return len(self.img_paths)
+    def _convert_label(self, raw_label, sample_id):
+        if not isinstance(raw_label, list) or len(raw_label) != len(FINDINGS):
+            raise ValueError(
+                f"Label of {sample_id!r} must be a multi-hot list of {len(FINDINGS)} findings, got {raw_label!r}. "
+                "Regenerate labels.json with glovita.datasets.helpers.chestxray14_split."
+            )
+        return [int(v) for v in raw_label]
 
 
 if __name__ == '__main__':

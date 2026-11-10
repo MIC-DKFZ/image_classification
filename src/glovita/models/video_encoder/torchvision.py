@@ -7,6 +7,7 @@ from glovita.models.video_encoder.common import (
     default_intermediate_names,
     filter_supported_kwargs,
     replace_first_conv3d,
+    stage_channels,
     strip_last_linear,
 )
 
@@ -38,10 +39,13 @@ class TorchvisionVideoEncoder(nn.Module):
             )
         self.output_dim = strip_last_linear(self.model)
         self.features_are_tokens = False
+        self.num_prefix_tokens = 0
         self.return_intermediates = bool(return_intermediates)
         self.intermediate_names = list(intermediate_names or [])
         if self.return_intermediates and not self.intermediate_names:
             self.intermediate_names = default_intermediate_names(self.model)
+        # output channels of the intermediate stages, used to size decoder heads
+        self.intermediate_channels = stage_channels(self.model, self.intermediate_names) if self.return_intermediates else {}
 
     def forward_features(self, x):
         if not self.return_intermediates:

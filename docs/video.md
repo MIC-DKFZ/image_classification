@@ -33,6 +33,16 @@ Current video encoder config families:
 These are wrappers around external model families, analogous to the image-side
 encoders such as `timm` and `torchvision`.
 
+The classifier of the wrapped model is removed: its last Linear (or the final
+1x1x1 convolution of torchvision's `s3d`) becomes an identity, and an output
+activation of the head (the Softmax of pytorchvideo's X3D/ResNet heads) is
+dropped, so the encoder returns pooled pre-classifier features, never class
+probabilities. Pooling and dropout of the original head are kept.
+
+With `input_channels` other than 3 the pretrained first convolution is adapted
+like timm's `adapt_input_conv`: one channel gets the sum of the RGB filters;
+other counts repeat the RGB filters and scale them by 3 / channels.
+
 Why this design is used:
 
 - encoder families differ in model construction details
@@ -97,7 +107,10 @@ For ResNet-like video backbones, the common default stage names are:
 - `layer3`
 - `layer4`
 
-If a backbone does not use those names, pass explicit `intermediate_names`.
+If a backbone does not use those names (e.g. torchvision `mvit_*`/`s3d`,
+pytorchvideo `slow_r50` with its `blocks.0` ... `blocks.4`), pass explicit
+`intermediate_names`; names that are not modules of the backbone raise an error
+at model construction that lists candidate names.
 
 ## Framewise Decoder Head
 
@@ -117,31 +130,39 @@ Important config fields:
 - `layer3_key`
 - `layer4_key`
 
-These keys tell the decoder which intermediate feature maps to consume.
+These keys tell the decoder which intermediate feature maps (5D, `(B, C, T, H, W)`)
+to consume, from fine to coarse. The decoder's channel widths are taken from the
+encoder's stages at model construction, so any backbone with four such stages
+works, not only `r3d_18`. Each stage is pooled over space with its time axis kept;
+the coarsest stage is upsampled in time to `num_clip_frames // 3`,
+`num_clip_frames // 2` and `num_clip_frames` steps (at least 1 each) and merged
+with the finer stages, so any clip length works. The output is
+`(B, num_classes, num_clip_frames)`. The encoder must have
+`return_intermediates` set and expose all four keys, otherwise model construction
+fails with the available stage names.
 
 ## Example Commands
+
+No video dataset config ships with the repository yet; register one (see
+[datasets/DATASET_STRUCTURE.md](datasets/DATASET_STRUCTURE.md)) and select it
+in place of `data:<your_video_dataset_config>` below.
 
 ### Clip-Level Video Classification
 
 ```bash
 glovita_train \
-  --data.dataset your_video_dataset \
-  --data.data_root_dir /data/videos \
-  --model.encoder.encoder_type torchvision_video \
-  --model.encoder.type r3d_18 \
-  --model.head.head_type classification
+  data:<your_video_dataset_config> --data.data_root_dir /data/videos \
+  model.encoder:torchvision_video_encoder_config --model.encoder.type r3d_18 \
+  model.head:classification_head_config
 ```
 
 ### Framewise Decoder Wiring
 
 ```bash
 glovita_train \
-  --data.dataset your_video_dataset \
-  --data.data_root_dir /data/videos \
-  --model.encoder.encoder_type torchvision_video \
-  --model.encoder.type r3d_18 \
-  --model.encoder.return_intermediates \
-  --model.head.head_type framewise_decoder_1d
+  data:<your_video_dataset_config> --data.data_root_dir /data/videos \
+  model.encoder:torchvision_video_encoder_config --model.encoder.type r3d_18 --model.encoder.return_intermediates \
+  model.head:framewise_decoder1_d_head_config
 ```
 
 If you need non-default intermediate names:

@@ -485,3 +485,68 @@ def test_explain_2d_png_run(tmp_path):
     assert all(r["lrp_target_chance"] != "" for r in rows)  # normalised input recognised as the raw image
     assert json.loads((out / "summary.json").read_text())["checks"]["lrp_rules_conservative"] is True
     assert len(list((out / "figures").glob("cls*__img*.png"))) == 2 and (out / "relevance" / "cls0__img0.npz").exists()
+
+
+def test_explain_single_logit_binary_run(tmp_path):
+    from glovita.cli.explain import ExplainConfig, main
+    from glovita.datasets.blosc2io import Blosc2IO
+
+    root = tmp_path / "data"
+    (root / "images").mkdir(parents=True)
+    rng = np.random.default_rng(0)
+    case_ids = [f"case{i}" for i in range(3)]
+    for case in case_ids:
+        Blosc2IO.save(rng.normal(size=(1, 16, 16, 16)).astype(np.float32), str(root / "images" / f"{case}.b2nd"))
+    (root / "labels.json").write_text(json.dumps({c: i % 2 for i, c in enumerate(case_ids)}))
+    (root / "splits.json").write_text(json.dumps([{"train": case_ids, "val": case_ids}]))
+    (root / "dataset.json").write_text(json.dumps({"num_classes": 1, "subtask": "multiclass"}))
+    _write_3d_run(tmp_path / "runs" / "0", root)
+    main(ExplainConfig(exp_dir=tmp_path / "runs", output_dir=tmp_path / "out", device="cpu", num_figures=1,
+                       faithfulness=True, faithfulness_steps=3))
+    with (tmp_path / "out" / "0" / "per_case.csv").open() as f:
+        rows = list(csv.DictReader(f))
+    assert [r["label"] for r in rows] == ["0", "1", "0"]
+    assert all(r["target_class"] == "1" and r["lrp_srg"] != "" for r in rows)  # the logit = evidence for class 1
+    for r in rows:  # the explained score is the logit: p(class 1) = sigmoid(score)
+        assert np.isclose(float(r["prob_target"]), 1 / (1 + np.exp(-float(r["score"]))), atol=1e-5)
+
+
+def _write_mil_task_run(run_dir, bags, task, subtask, num_classes):
+    from glovita.configs.data import PrecomputedFeaturesConfig
+    from glovita.configs.model import BagPoolHeadConfig, ModelConfig, PrecomputedEncoderConfig
+    from glovita.configs.root import RootConfig
+    from glovita.models.factory import build_model
+
+    config = RootConfig(
+        data=PrecomputedFeaturesConfig(data_root_dir=bags.parent, num_classes=num_classes, task=task, subtask=subtask,
+                                       train_features_file=bags, val_features_file=bags, dataset_kwargs={"feature_key": "feats"}),
+        model=ModelConfig(encoder=PrecomputedEncoderConfig(feature_dim=16), head=BagPoolHeadConfig(pooling="mean")),
+        task={"metrics": ["mse"]} if task == "Regression" else {"metrics": ["acc"]},
+    )
+    (run_dir / "checkpoints").mkdir(parents=True)
+    (run_dir / "config.json").write_text(config.model_dump_json())
+    torch.manual_seed(0)
+    torch.save({"model": build_model(config.model, output_dim=num_classes).state_dict(), "epoch": 0}, run_dir / "checkpoints" / "last.pt")
+
+
+def test_explain_mil_multilabel_and_regression_runs(tmp_path):
+    from glovita.cli.explain import ExplainConfig, main
+
+    bags = _write_bags(tmp_path / "bags.h5", "ptr")
+    with h5py.File(bags, "a") as f:
+        del f["labels"]
+        f["labels"] = np.array([[1, 0, 1], [0, 1, 0], [1, 1, 0], [0, 0, 0]])
+    _write_mil_task_run(tmp_path / "runs" / "multilabel", bags, "Classification", "multilabel", 3)
+    regression = _write_bags(tmp_path / "regression.h5", "ptr")
+    with h5py.File(regression, "a") as f:
+        del f["labels"]
+        f["labels"] = np.array([0.5, 1.5, 2.5, 3.5])
+    _write_mil_task_run(tmp_path / "runs" / "regression", regression, "Regression", "regression", 1)
+    main(ExplainConfig(exp_dir=tmp_path / "runs", output_dir=tmp_path / "out", target_class=2, methods=["lrp", "single"],
+                       faithfulness=True, faithfulness_steps=3))
+    with (tmp_path / "out" / "multilabel" / "per_case.csv").open() as f:
+        rows = list(csv.DictReader(f))
+    assert [r["label"] for r in rows] == ["1", "0", "0", "0"]  # label 2 of the multi-hot rows
+    assert all(r["target_class"] == "2" and float(r["lrp_conservation_error"]) < 1e-4 and r["lrp_srg"] != "" for r in rows)
+    summary = json.loads((tmp_path / "out" / "summary.json").read_text())
+    assert "skipped" in next(v for k, v in summary.items() if k.endswith("regression"))

@@ -10,18 +10,25 @@ PCam has H5 files that need to be extracted first:
 - camelyonpatch_level_2_split_test_x.h5.gz (needs unzipping)
 - camelyonpatch_level_2_split_test_y.h5.gz (needs unzipping)
 
-This script extracts images from H5 files and creates our 60/20/20 splits.
+This script extracts the images from the H5 files and keeps PCam's official splits
+(train -> "train", valid -> "val", test -> "test"). The official splits are disjoint by
+whole-slide image, so patches of one slide never appear in two splits; re-splitting per
+patch would leak slides between train and test.
+
+With --skip_extraction the images already in images/ are reused; their labels are read
+from the y H5 files (or, without them, from an existing labels.json).
 """
 
 import argparse
 import json
-import os
 from pathlib import Path
 import numpy as np
 import h5py
 from PIL import Image
 from tqdm import tqdm
-from sklearn.model_selection import StratifiedShuffleSplit
+
+# official PCam split file prefix -> our split name
+OFFICIAL_SPLITS = {"train": "train", "valid": "val", "test": "test"}
 
 
 def extract_h5_to_images(h5_path, y_h5_path, output_dir, prefix):
@@ -44,13 +51,20 @@ def extract_h5_to_images(h5_path, y_h5_path, output_dir, prefix):
             img_name = f"{prefix}_{idx:06d}.png"
             img_path = output_dir / img_name
 
-            img = Image.fromarray(img_array, mode='RGB')
+            img = Image.fromarray(img_array)
             img.save(img_path)
 
             image_ids.append(img_name)
             image_labels.append(label)
 
     return image_ids, image_labels
+
+
+def read_h5_labels(y_h5_path, prefix):
+    """Image ids and labels of one official split without extracting the images."""
+    with h5py.File(y_h5_path, "r") as f_y:
+        labels = f_y["y"][:, 0, 0, 0]
+    return [f"{prefix}_{idx:06d}.png" for idx in range(len(labels))], [int(v) for v in labels]
 
 
 def main():
@@ -60,96 +74,50 @@ def main():
     ap.add_argument("--images_dir", default="images", help="Output images folder")
     ap.add_argument("--out_json", default="splits.json", help="Output splits file")
     ap.add_argument("--out_labels", default="labels.json", help="Output labels file")
-    ap.add_argument("--train_frac", type=float, default=0.6)
-    ap.add_argument("--val_frac", type=float, default=0.2)
-    ap.add_argument("--test_frac", type=float, default=0.2)
-    ap.add_argument("--seed", type=int, default=42)
-    ap.add_argument("--skip_extraction", action="store_true", help="Skip image extraction if already done")
+    ap.add_argument("--skip_extraction", action="store_true", help="Reuse images extracted by an earlier run")
     args = ap.parse_args()
-
-    if not np.isclose(args.train_frac + args.val_frac + args.test_frac, 1.0):
-        raise ValueError("train_frac + val_frac + test_frac must sum to 1.0")
 
     root = Path(args.root)
     pcam_dir = root / args.pcam_dir
     images_dir = root / args.images_dir
+    labels_path = root / args.out_labels
+    previous_labels = json.loads(labels_path.read_text()) if labels_path.exists() else {}
 
-    all_image_ids = []
-    all_labels = []
-
-    if not args.skip_extraction:
-        # Extract train
-        train_x_path = pcam_dir / "camelyonpatch_level_2_split_train_x.h5"
-        train_y_path = pcam_dir / "camelyonpatch_level_2_split_train_y.h5"
-        if train_x_path.exists() and train_y_path.exists():
-            train_ids, train_labels = extract_h5_to_images(
-                train_x_path, train_y_path, images_dir, "train"
-            )
-            all_image_ids.extend(train_ids)
-            all_labels.extend(train_labels)
-
-        # Extract valid
-        valid_x_path = pcam_dir / "camelyonpatch_level_2_split_valid_x.h5"
-        valid_y_path = pcam_dir / "camelyonpatch_level_2_split_valid_y.h5"
-        if valid_x_path.exists() and valid_y_path.exists():
-            valid_ids, valid_labels = extract_h5_to_images(
-                valid_x_path, valid_y_path, images_dir, "valid"
-            )
-            all_image_ids.extend(valid_ids)
-            all_labels.extend(valid_labels)
-
-        # Note: test files are .gz and need unzipping first
-        # You can unzip them manually: gunzip *.h5.gz
-        test_x_path = pcam_dir / "camelyonpatch_level_2_split_test_x.h5"
-        test_y_path = pcam_dir / "camelyonpatch_level_2_split_test_y.h5"
-        if test_x_path.exists() and test_y_path.exists():
-            test_ids, test_labels = extract_h5_to_images(
-                test_x_path, test_y_path, images_dir, "test"
-            )
-            all_image_ids.extend(test_ids)
-            all_labels.extend(test_labels)
+    splits_out = {}
+    labels_dict = {}
+    for prefix, split in OFFICIAL_SPLITS.items():
+        x_path = pcam_dir / f"camelyonpatch_level_2_split_{prefix}_x.h5"
+        y_path = pcam_dir / f"camelyonpatch_level_2_split_{prefix}_y.h5"
+        if not args.skip_extraction:
+            if not (x_path.exists() and y_path.exists()):
+                print(f"Warning: {x_path.name} / {y_path.name} not found (unzip the .h5.gz files first); no {split} split.")
+                continue
+            ids, labels = extract_h5_to_images(x_path, y_path, images_dir, prefix)
+        elif y_path.exists():
+            ids, labels = read_h5_labels(y_path, prefix)
         else:
-            print(f"Warning: Test H5 files not found. Make sure to unzip .gz files first.")
-    else:
-        # Load from existing images
-        print("Loading existing images...")
-        for img_path in images_dir.glob("*.png"):
-            all_image_ids.append(img_path.name)
-            # We'll need to load labels separately if skipping extraction
-        print(f"Warning: --skip_extraction requires pre-existing labels.json")
+            ids = sorted(p.name for p in images_dir.glob(f"{prefix}_*.png"))
+            missing = [i for i in ids if i not in previous_labels]
+            if missing:
+                raise FileNotFoundError(
+                    f"--skip_extraction: {len(missing)} {prefix} images have no label (no {y_path.name} and not in "
+                    f"{labels_path}), e.g. {missing[:3]}"
+                )
+            labels = [int(previous_labels[i]) for i in ids]
+        missing_images = [i for i in ids if not (images_dir / i).is_file()]
+        if missing_images:
+            raise FileNotFoundError(f"{len(missing_images)} {prefix} images missing under {images_dir}, e.g. {missing_images[:3]}")
+        if not ids:
+            continue
+        splits_out[split] = ids
+        labels_dict.update(zip(ids, labels))
 
-    labels = np.array(all_labels)
+    if "train" not in splits_out or "val" not in splits_out:
+        raise FileNotFoundError(f"PCam train and valid H5 files are required under {pcam_dir}.")
 
-    # Stratified split
-    sss1 = StratifiedShuffleSplit(n_splits=1, test_size=args.test_frac, random_state=args.seed)
-    trainval_idx, test_idx = next(sss1.split(np.zeros_like(labels), labels))
-
-    trainval_ids = [all_image_ids[i] for i in trainval_idx]
-    trainval_labels = labels[trainval_idx]
-    test_ids = [all_image_ids[i] for i in test_idx]
-
-    # Split train vs val
-    val_rel = args.val_frac / (args.train_frac + args.val_frac)
-    sss2 = StratifiedShuffleSplit(n_splits=1, test_size=val_rel, random_state=args.seed + 1)
-    train_idx, val_idx = next(sss2.split(np.zeros_like(trainval_labels), trainval_labels))
-
-    train_ids = [trainval_ids[i] for i in train_idx]
-    val_ids = [trainval_ids[i] for i in val_idx]
-
-    # Verify no overlap
-    assert set(train_ids).isdisjoint(val_ids)
-    assert set(train_ids).isdisjoint(test_ids)
-    assert set(val_ids).isdisjoint(test_ids)
-
-    # Save splits
-    splits_out = {"train": train_ids, "val": val_ids, "test": test_ids}
     splits_path = root / args.out_json
     with open(splits_path, "w", encoding="utf-8") as f:
         json.dump(splits_out, f, indent=2)
-
-    # Save labels
-    labels_dict = {img_id: int(label) for img_id, label in zip(all_image_ids, all_labels)}
-    labels_path = root / args.out_labels
     with open(labels_path, "w", encoding="utf-8") as f:
         json.dump(labels_dict, f, indent=2)
 
@@ -162,10 +130,9 @@ def main():
     print(f"Wrote {splits_path}")
     print(f"Wrote {labels_path}")
     print(f"Wrote {class_map_path}")
-    print(f"train: {len(train_ids)} images")
-    print(f"val:   {len(val_ids)} images")
-    print(f"test:  {len(test_ids)} images")
-    print(f"Class distribution: 0={sum(labels==0)}, 1={sum(labels==1)}")
+    for split, ids in splits_out.items():
+        positives = sum(labels_dict[i] for i in ids)
+        print(f"{split}: {len(ids)} images, {positives} tumor")
 
 
 if __name__ == "__main__":

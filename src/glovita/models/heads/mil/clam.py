@@ -346,14 +346,17 @@ class _BaseClam(nn.Module):
             training=self.training,
             valid_mask=valid_mask,
         )
+        # attention dropout only acts on the pooling weights; the returned logits (used for the
+        # instance selection, top-k branch and attention outputs) are the undropped ones
+        pooling_logits = attention_logits
         if keep_mask is not None:
             if valid_mask is not None:
                 keep_mask = keep_mask & valid_mask
-            attention_logits = attention_logits.masked_fill(
+            pooling_logits = attention_logits.masked_fill(
                 ~keep_mask, torch.finfo(attention_logits.dtype).min
             )
 
-        attention_weights = _masked_softmax(attention_logits, valid_mask)
+        attention_weights = _masked_softmax(pooling_logits, valid_mask)
         bag_features = torch.matmul(attention_weights, projected)
         if features.dim() == 2:
             bag_features = bag_features.squeeze(0)
@@ -362,6 +365,18 @@ class _BaseClam(nn.Module):
             projected = projected.squeeze(0)
         return attention_logits, bag_features, projected, mask
 
+    def _in_class_mask(self, label: torch.Tensor, batch_size: int) -> torch.Tensor:
+        """(B, C) bool: the classes each bag belongs to. Class indices (one per bag, multiclass) are one-hot
+        encoded; multi-hot targets (one entry per bag and class, multilabel) are used directly."""
+        if self.n_classes > 1 and label.numel() == batch_size * self.n_classes:
+            return label.reshape(batch_size, self.n_classes) > 0.5
+        if label.numel() != batch_size:
+            raise ValueError(
+                f"CLAM instance loss expects one class index or {self.n_classes} multi-hot entries per bag, "
+                f"got a label of shape {tuple(label.shape)} for {batch_size} bag(s)."
+            )
+        return F.one_hot(label.reshape(-1).long(), num_classes=self.n_classes).bool()
+
     def _instance_eval_single_bag(
         self,
         attention_weights: torch.Tensor,
@@ -369,12 +384,12 @@ class _BaseClam(nn.Module):
         label: torch.Tensor,
         mask: torch.Tensor | None,
     ) -> torch.Tensor | None:
-        inst_labels = F.one_hot(label.view(-1), num_classes=self.n_classes).squeeze(0)
+        inst_labels = self._in_class_mask(label, 1)[0].tolist()
         total_inst_loss: torch.Tensor | None = None
         valid_mask = mask if mask is not None else None
 
         for class_index, classifier in enumerate(self.instance_classifiers):
-            inst_label = int(inst_labels[class_index].item())
+            inst_label = int(inst_labels[class_index])
             branch_attention = attention_weights[min(class_index, attention_weights.shape[0] - 1)]
 
             if inst_label == 1:
@@ -437,7 +452,7 @@ class _BaseClam(nn.Module):
 
         top_logits = instance_logits(top_scores.topk(k, dim=-1).indices)
         bottom_logits = instance_logits(bottom_scores.topk(k, dim=-1, largest=False).indices)
-        in_class = F.one_hot(label.view(-1), num_classes=self.n_classes).bool()  # (B, C)
+        in_class = self._in_class_mask(label, attention_weights.shape[0])  # (B, C)
         # in-class: top-k are positives, bottom-k negatives (equal counts, so the mean of both halves);
         # out-of-class (subtyping): top-k are negatives
         out_of_class = mean_ce(top_logits, 0) if self.subtyping else torch.zeros_like(in_class, dtype=top_logits.dtype)
@@ -497,7 +512,7 @@ class _BaseClam(nn.Module):
             attention_logits,
             k=self.k_topk,
             tau=self.attn_tau,
-            stochastic=False,
+            stochastic=self.stochastic_topk,
             training=self.training,
             mask=mask,
         )
@@ -544,7 +559,8 @@ class _BaseClam(nn.Module):
         self.last_aux = {}
         total_aux_loss: torch.Tensor | None = None
 
-        if self.stochastic_topk and self.topk_consistency_weight > 0:
+        # a training regulariser (random noise): skipped in eval so validation losses are deterministic
+        if self.training and self.stochastic_topk and self.topk_consistency_weight > 0:
             topk_loss = self._topk_consistency_loss(
                 attention_logits=attention_logits,
                 projected_features=projected_features,
@@ -555,8 +571,6 @@ class _BaseClam(nn.Module):
             total_aux_loss = topk_loss * self.topk_consistency_weight
 
         if self.instance_eval_enabled and label is not None:
-            if logits.dim() == 1:
-                label = label.view(1)
             if attention_logits.dim() == 2:
                 instance_loss = self._instance_eval_single_bag(
                     attention_weights=_masked_softmax(
@@ -564,8 +578,8 @@ class _BaseClam(nn.Module):
                         _normalize_attention_mask(mask, attention_logits.unsqueeze(0)),
                     ).squeeze(0),
                     projected_features=projected_features,
-                    label=label[0],
-                    mask=mask,
+                    label=label,
+                    mask=None if mask is None else mask.reshape(-1),
                 )
             else:
                 batch_losses = []

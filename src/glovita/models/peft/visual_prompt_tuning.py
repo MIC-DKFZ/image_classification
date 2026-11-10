@@ -1,42 +1,43 @@
 from __future__ import annotations
+
 import math
-from typing import Iterable, Optional, Sequence, Tuple, List
+from typing import Iterable, List, Optional, Sequence
 
 import torch
 from torch import nn
 
-from glovita.models.peft.arch import backbone_arch_name
-
-
-MODEL_TO_MODULE_MAPPING = {
-    "VisionTransformer": ["model.blocks", "norm1.normalized_shape"],  # mae_timm
-    "DinoVisionTransformer": ["model.blocks", "norm1.normalized_shape"],  # dinov3_reference
-    "DINOv3ViTModel": ["model.layer", "norm1.normalized_shape"],  # dinov3
-    "ViTModel": ["model.encoder.layer", "layernorm_before.normalized_shape"],  # supervised
-    "ViTMAEModel": ["model.encoder.layer", "layernorm_before.normalized_shape"],  # mae
-    "Primus": ["model.eva.blocks", "norm1.normalized_shape"],  # nnFoundation ViT (no CLS token)
-}
+from glovita.models.peft.adapt_former import first_tensor, replace_first_tensor
+from glovita.models.peft.arch import (
+    attach_grid_recorder,
+    declared_num_prefix_tokens,
+    find_patch_embed_conv,
+    get_module,
+    require_blocks,
+    unfreeze_head,
+)
+from glovita.models.peft.ssf import output_dim
 
 
 class VisualPromptTuning:
     """
-    Visual Prompt Tuning (VPT) wrapper that augments an existing ViT/EVA model
-    by prepending learnable prompt tokens (shallow or deep) via forward pre-hooks.
+    Visual Prompt Tuning (VPT, ECCV 2022): learnable prompt tokens in the token sequence of a ViT,
+    inserted with forward hooks (no backbone edits).
 
-    - No edits to the backbone.
-    - Shallow VPT: insert prompts before the first block once; they flow through all blocks.
-    - Deep VPT: for each block i, remove previous prompts and insert a new, per-layer prompt.
+    - Shallow VPT: prompts are inserted before the first block and flow through all blocks.
+    - Deep VPT: prompts are inserted before the first of `deep_layers` and replaced by new,
+      per-layer prompts before every following layer in `deep_layers` (all blocks by default).
 
-    Args:
-        model:              Pretrained ViT/EVA backbone (timm-style).
-        num_tokens:         Number of prompt tokens to prepend.
-        deep:               If True, use VPT-Deep; else VPT-Shallow.
-        project_dim:        If not None and != hidden_dim, project prompts to `hidden_dim`.
-        dropout:            Dropout applied to prompt tokens.
-        init_scale:         Xavier-uniform range scale (matches common VPT init).
-        hidden_dim:         Force hidden size if it cannot be inferred.
-        deep_layers:        Optional subset of layer indices to apply deep prompts to.
-                            If None and deep=True, applies to all layers.
+    Prompts are inserted after all prefix tokens (CLS, registers, distillation token), i.e. right
+    before the patch tokens, and removed again after the last block, so the encoder output (and
+    any token aggregation or register slicing downstream) sees the original token layout.
+    Attention modules that exclude prefix tokens from RoPE (timm Eva, PRIMUS) get their prefix
+    count raised by the prompt count; DINOv3 derives it from the patch count itself.
+
+    Parameters: `prompt_embeddings` [1, T, d] (the first prompted layer) and, for deep VPT,
+    `deep_prompt_embeddings` [len(deep_layers) - 1, T, d] (the following ones), plus the
+    optional projection `prompt_proj` when `project_dim` differs from the hidden size.
+
+    Paper: https://arxiv.org/abs/2203.12119
     """
 
     def __init__(
@@ -56,181 +57,102 @@ class VisualPromptTuning:
         self.deep = bool(deep)
         self.dropout = nn.Dropout(dropout)
 
-        arch = backbone_arch_name(self.model)
-        target_modules = MODEL_TO_MODULE_MAPPING[arch]
-        # Prompts go after the CLS token; PRIMUS has none, so they go first.
-        self.prompt_pos = 0 if arch == "Primus" else 1
+        blocks = [blk for _, blk, _ in require_blocks(self.model, "visual_prompt_tuning")]
+        layout = require_blocks(self.model, "visual_prompt_tuning")[0][2]
+        n_blocks = len(blocks)
 
-        self.blocks = get_module(self, target_modules[0])
-        if not isinstance(self.blocks, (nn.Sequential, nn.ModuleList)) or len(self.blocks) == 0:
-            raise ValueError("Expected a non-empty nn.Sequential or nn.ModuleList of blocks.")
-
-        # Hidden size
-        self.hidden_dim = int(hidden_dim) if hidden_dim is not None else get_module(self.blocks[0], target_modules[1])[0]
-
-        # Prompt (content) dimension before optional projection
+        self.hidden_dim = int(hidden_dim) if hidden_dim is not None else output_dim(get_module(blocks[0], layout.norm1))
         prompt_in_dim = self.hidden_dim if project_dim is None else int(project_dim)
 
-        # Prompt parameters
-        # Xavier-like uniform range (matches common VPT init heuristic)
-        val = (init_scale * math.sqrt(6.0 / (3 * 16 * 16 + prompt_in_dim)))  # 3 * 16*16 = rough RGB*patch_area; harmless for init
+        if self.deep:
+            layers = sorted(set(deep_layers)) if deep_layers is not None else list(range(n_blocks))
+            bad = [i for i in layers if not 0 <= i < n_blocks]
+            if bad or not layers:
+                raise ValueError(f"VPT deep_layers must be non-empty block indices in [0, {n_blocks}), got {deep_layers}.")
+        else:
+            layers = [0]
+        self.vpt_layers: List[int] = layers
+
+        # Xavier-like uniform range (common VPT init heuristic)
+        val = init_scale * math.sqrt(6.0 / (3 * 16 * 16 + prompt_in_dim))
         self.prompt_embeddings = nn.Parameter(torch.empty(1, self.num_tokens, prompt_in_dim))
         nn.init.uniform_(self.prompt_embeddings, -val, val)
-
-        # Optional per-layer deep prompts
-        self.deep_layers: List[int]
-        if self.deep:
-            all_idx = list(range(len(self.blocks)))
-            self.deep_layers = list(deep_layers) if deep_layers is not None else all_idx
-            # Typically VPT-Deep uses prompts for all but possibly the last; using all is fine.
-            self.deep_prompt_embeddings = nn.Parameter(
-                torch.empty(len(self.deep_layers), self.num_tokens, prompt_in_dim)
-            )
+        if len(layers) > 1:
+            self.deep_prompt_embeddings = nn.Parameter(torch.empty(len(layers) - 1, self.num_tokens, prompt_in_dim))
             nn.init.uniform_(self.deep_prompt_embeddings, -val, val)
         else:
             self.register_parameter("deep_prompt_embeddings", None)
-            self.deep_layers = []
 
-        # Optional projection to transformer hidden size
         if project_dim is not None and project_dim != self.hidden_dim:
             self.prompt_proj = nn.Linear(prompt_in_dim, self.hidden_dim)
             nn.init.kaiming_normal_(self.prompt_proj.weight, a=0.0, mode="fan_out")
         else:
             self.prompt_proj = nn.Identity()
 
-        # Hook handles
-        self._hook_handles: List[torch.utils.hooks.RemovableHandle] = []
-        VisualPromptTuning._install_hooks(self)
-        if arch == "Primus":
-            VisualPromptTuning._setup_primus_prompts(self)
+        # Prefix-token count: declared by the encoder / backbone, else inferred from the patch grid
+        self._vpt_prefix = declared_num_prefix_tokens(self)
+        self._vpt_grid = None
+        if self._vpt_prefix is None:
+            if find_patch_embed_conv(self.model) is None:
+                raise ValueError("VPT: cannot determine the number of prefix tokens of this backbone.")
+            self._vpt_grid = attach_grid_recorder(self.model)
 
-        VisualPromptTuning.freeze_backbone(self)
+        # Attention modules that apply RoPE after their own prefix count must skip the prompts too
+        for blk in blocks:
+            attn = get_module(blk, layout.attn)
+            if isinstance(getattr(attn, "num_prefix_tokens", None), int):
+                attn.num_prefix_tokens += self.num_tokens
 
-    # ---------- Public control ----------
+        VisualPromptTuning._install_hooks(self, blocks)
 
-    def freeze_backbone(self, eval_mode: bool = True) -> None:
-        """Freeze all backbone params; keep only prompts trainable."""
         for p in self.model.parameters():
             p.requires_grad = False
-        # Ensure prompt params are trainable
         for p in VisualPromptTuning.prompt_parameters(self):
             p.requires_grad = True
-        if eval_mode:
-            self.model.eval()
-
-    def unfreeze_backbone(self) -> None:
-        for p in self.model.parameters():
-            p.requires_grad = True
-        self.model.train()
+        unfreeze_head(self)
 
     def prompt_parameters(self) -> Iterable[nn.Parameter]:
         yield self.prompt_embeddings
         if isinstance(self.prompt_proj, nn.Linear):
             yield from self.prompt_proj.parameters()
-        if self.deep and self.deep_prompt_embeddings is not None:
+        if self.deep_prompt_embeddings is not None:
             yield self.deep_prompt_embeddings
-
-    def remove_hooks(self) -> None:
-        for h in self._hook_handles:
-            h.remove()
-        self._hook_handles.clear()
-
-    def _setup_primus_prompts(self) -> None:
-        """PRIMUS: keep the prompts out of RoPE and drop them before token pooling."""
-        # EvaAttention applies RoPE only after its first `num_prefix_tokens` tokens
-        for block in self.blocks:
-            block.attn.num_prefix_tokens += self.num_tokens
-
-        def strip_prompts(_module: nn.Module, _inputs, output):
-            x, keep_indices = output
-            return x[:, self.num_tokens :, :], keep_indices
-
-        self.model.eva.register_forward_hook(strip_prompts)
 
     # ---------- Internal: hooks ----------
 
-    def _install_hooks(self) -> None:
-        VisualPromptTuning.remove_hooks(self)
-        if self.deep:
-            # Per-layer hooks
-            idx_map = {layer_idx: i for i, layer_idx in enumerate(self.deep_layers)}
-            first_layer = True
-            for layer_idx, block in enumerate(self.blocks):
-                if layer_idx in idx_map:
-                    if first_layer:
-                        h = block.register_forward_pre_hook(VisualPromptTuning._make_shallow_hook(self), with_kwargs=False)
-                        first_layer = False
-                    else:
-                        dp_index = idx_map[layer_idx]
-                        h = block.register_forward_pre_hook(
-                            VisualPromptTuning._make_deep_hook(self, dp_index), with_kwargs=False
-                        )
-                    self._hook_handles.append(h)
-        else:
-            # Shallow: only before the first block
-            first_block = self.blocks[0]
-            h = first_block.register_forward_pre_hook(VisualPromptTuning._make_shallow_hook(self), with_kwargs=False)
-            self._hook_handles.append(h)
+    def _prefix_count(self, x: torch.Tensor) -> int:
+        if self._vpt_prefix is not None:
+            return self._vpt_prefix
+        n_prefix = x.shape[1] - math.prod(self._vpt_grid.grid)
+        if n_prefix < 0:
+            raise RuntimeError("VPT: fewer tokens than patches; token dropping is not supported.")
+        return n_prefix
 
-    def _make_shallow_hook(self):
-        """
-        Insert the (same) prompt tokens once before block 0; they then flow through
-        all later blocks unchanged. This mimics shallow VPT: prepend after [CLS].
-        """
-        def hook(_module: nn.Module, inputs: Tuple[torch.Tensor, ...]):
-            x = inputs[0]  # x: [B, 1+N, D] after pos_embed + drop
-            is_list = False
-            if isinstance(x, list):
-                x = x[0]
-                is_list = True
-            B = x.shape[0]
-            pe = self.prompt_proj(self.prompt_embeddings).expand(B, -1, -1)
-            pe = self.dropout(pe)
-            # Insert after CLS (index 0): [CLS] + [PROMPTS] + [PATCHES]; PRIMUS: [PROMPTS] + [PATCHES]
-            p = self.prompt_pos
-            x_new = torch.cat((x[:, :p, :], pe, x[:, p:, :]), dim=1)
-            if is_list:
-                x_new = [x_new]
-            inputs = (x_new, *inputs[1:])
-            return inputs
-        return hook
+    def _prompts(self, index: int, batch: int) -> torch.Tensor:
+        emb = self.prompt_embeddings[0] if index == 0 else self.deep_prompt_embeddings[index - 1]
+        return self.dropout(self.prompt_proj(emb).expand(batch, -1, -1))
 
-    def _make_deep_hook(self, dp_index: int):
-        """
-        For block k: remove previous prompts (positions 1..P if present), then
-        insert this block's deep prompts after CLS. Matches common VPT-Deep.
-        """
-        def hook(_module: nn.Module, inputs: Tuple[torch.Tensor, ...]):
-            x = inputs[0]  # x: [B, 1+N(+P), D]
-            is_list = False
-            if isinstance(x, list):
-                x = x[0]
-                is_list = True
-            B = x.shape[0]
-            # # Remove previously injected prompts if sequence already contains them
-            # if x.shape[1] >= 1 + self.num_tokens + 1:
-            #     # assume prompts occupy positions 1..P
-            p = self.prompt_pos
-            x = torch.cat((x[:, :p, :], x[:, p + self.num_tokens :, :]), dim=1)
+    def _install_hooks(self, blocks: list) -> None:
+        state = {}
+        model = self
 
-            pe = self.prompt_proj(self.deep_prompt_embeddings[dp_index]).expand(B, -1, -1)
-            pe = self.dropout(pe)
-            x_new = torch.cat((x[:, :p, :], pe, x[:, p:, :]), dim=1)
-            if is_list:
-                x_new = [x_new]
-            inputs = (x_new, *inputs[1:])
-            return inputs
-        return hook
+        def make_insert_hook(index: int):
+            def hook(_module, inputs):
+                x = first_tensor(inputs[0])
+                if index == 0:
+                    state["pos"] = VisualPromptTuning._prefix_count(model, x)
+                p = state["pos"]
+                if index > 0:  # drop the previous layer's prompts
+                    x = torch.cat((x[:, :p], x[:, p + model.num_tokens :]), dim=1)
+                x = torch.cat((x[:, :p], VisualPromptTuning._prompts(model, index, x.shape[0]), x[:, p:]), dim=1)
+                return (replace_first_tensor(inputs[0], x), *inputs[1:])
+            return hook
 
+        def strip_hook(_module, _inputs, output):
+            x = first_tensor(output)
+            p = state["pos"]
+            return replace_first_tensor(output, torch.cat((x[:, :p], x[:, p + model.num_tokens :]), dim=1))
 
-def get_module(module: nn.Module, name: str) -> nn.Module:
-    """Traverse a module hierarchy by dot-separated name and return the submodule."""
-    current = module
-    for attr in name.split("."):
-        # Try named_children / _modules first (safe for nn.Module containers)
-        if attr in current._modules:
-            current = current._modules[attr]
-        else:
-            # Fall back to normal attribute lookup (e.g. plain fields)
-            current = getattr(current, attr)
-    return current
+        for index, layer in enumerate(self.vpt_layers):
+            blocks[layer].register_forward_pre_hook(make_insert_hook(index))
+        blocks[-1].register_forward_hook(strip_hook)

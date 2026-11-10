@@ -15,8 +15,15 @@ class BaseDataConfig(BaseModel):
     data_root_dir: Path = Field(description="Dataset root directory.")
     # Subsample training data to this fraction (None = use full dataset).
     data_fraction: Optional[float] = Field(default=None, gt=0.0, le=1.0, description="Optional fraction of the training set to keep.")
-    # Cross-validation fold identifier (e.g. "0", "1"). None = use default split.
-    fold: Optional[str] = Field(default=None, description="Optional fold identifier. Dataset implementations decide how to interpret it.")
+    # Cross-validation fold identifier (e.g. "0", "1"). None = the split file's only fold.
+    fold: Optional[str] = Field(
+        default=None,
+        description=(
+            "Cross-validation fold: index into a split file with a list of per-fold splits, or key of one with a "
+            "dict of folds. None works only when the split file has a single fold; datasets without folds accept "
+            "only None or '0'. Precomputed feature paths may contain '{fold}'."
+        ),
+    )
     # Stratify the data-fraction subsample by class label when subsampling.
     stratified: bool = Field(default=True, description="Stratify the data_fraction subsample by label when possible.")
     # User-facing augmentation defaults and overrides. Dataset-specific defaults
@@ -34,6 +41,8 @@ class BaseDataConfig(BaseModel):
 # ---------------------------------------------------------------------------
 
 class Cifar10Config(BaseDataConfig):
+    """CIFAR-10. There is no separate test set: the official 10k test images are used as val and as test."""
+
     dataset: Literal["cifar10"] = "cifar10"
     num_classes: int = 10
     task: Literal["Classification"] = "Classification"
@@ -47,6 +56,8 @@ class Cifar10Config(BaseDataConfig):
 
 
 class Cifar100Config(BaseDataConfig):
+    """CIFAR-100. There is no separate test set: the official 10k test images are used as val and as test."""
+
     dataset: Literal["cifar100"] = "cifar100"
     num_classes: int = 100
     task: Literal["Classification"] = "Classification"
@@ -60,11 +71,12 @@ class Cifar100Config(BaseDataConfig):
 
 
 class ImagenetConfig(BaseDataConfig):
+    """ImageNet-1k. The official validation set is used as val and as test (the test labels are not public)."""
+
     dataset: Literal["imagenet"] = "imagenet"
     num_classes: int = 1000
     task: Literal["Classification"] = "Classification"
     subtask: Literal["multiclass"] = "multiclass"
-    data_fraction: Optional[float] = 0.1
     augmentation: AugmentationConfig = Field(
         default_factory=lambda: AugmentationConfig(
             train_policy="randaugment_448",
@@ -78,7 +90,6 @@ class PCamConfig(BaseDataConfig):
     num_classes: int = 2
     task: Literal["Classification"] = "Classification"
     subtask: Literal["multiclass"] = "multiclass"
-    data_fraction: Optional[float] = 0.1
     augmentation: AugmentationConfig = Field(
         default_factory=lambda: AugmentationConfig(
             train_policy="dataset_specific",
@@ -92,7 +103,6 @@ class RxRx1Config(BaseDataConfig):
     num_classes: int = 1139
     task: Literal["Classification"] = "Classification"
     subtask: Literal["multiclass"] = "multiclass"
-    data_fraction: Optional[float] = 0.1
     augmentation: AugmentationConfig = Field(
         default_factory=lambda: AugmentationConfig(
             train_policy="dataset_specific",
@@ -106,7 +116,6 @@ class NeuDetConfig(BaseDataConfig):
     num_classes: int = 6
     task: Literal["Classification"] = "Classification"
     subtask: Literal["multiclass"] = "multiclass"
-    data_fraction: Optional[float] = 0.1
     augmentation: AugmentationConfig = Field(
         default_factory=lambda: AugmentationConfig(
             train_policy="dataset_specific",
@@ -116,11 +125,12 @@ class NeuDetConfig(BaseDataConfig):
 
 
 class ZooScanNetConfig(BaseDataConfig):
+    """ZooScanNet. The class count depends on the split helper's filtering: set num_classes to len(class_map.json)."""
+
     dataset: Literal["zooscannet"] = "zooscannet"
     num_classes: int = 20
     task: Literal["Classification"] = "Classification"
     subtask: Literal["multiclass"] = "multiclass"
-    data_fraction: Optional[float] = 0.1
     augmentation: AugmentationConfig = Field(
         default_factory=lambda: AugmentationConfig(
             train_policy="dataset_specific",
@@ -134,7 +144,6 @@ class AIDConfig(BaseDataConfig):
     num_classes: int = 30
     task: Literal["Classification"] = "Classification"
     subtask: Literal["multiclass"] = "multiclass"
-    data_fraction: Optional[float] = 0.1
     augmentation: AugmentationConfig = Field(
         default_factory=lambda: AugmentationConfig(
             train_policy="aid_large_crop",
@@ -144,14 +153,15 @@ class AIDConfig(BaseDataConfig):
 
 
 class ChestXRay14Config(BaseDataConfig):
+    """ChestXray14 as 14-finding multilabel classification ("No Finding" = all zeros)."""
+
     dataset: Literal["chestxray14"] = "chestxray14"
     num_classes: int = 14
     task: Literal["Classification"] = "Classification"
     subtask: Literal["multilabel"] = "multilabel"
-    data_fraction: Optional[float] = 0.1
     augmentation: AugmentationConfig = Field(
         default_factory=lambda: AugmentationConfig(
-            train_policy="default_2d_2",
+            train_policy="dataset_specific",
             test_policy="shared_default_2d",
         )
     )
@@ -162,7 +172,6 @@ class RESISC45Config(BaseDataConfig):
     num_classes: int = 45
     task: Literal["Classification"] = "Classification"
     subtask: Literal["multiclass"] = "multiclass"
-    data_fraction: Optional[float] = 0.1
     augmentation: AugmentationConfig = Field(
         default_factory=lambda: AugmentationConfig(
             train_policy="dataset_specific",
@@ -176,7 +185,6 @@ class Flowers102Config(BaseDataConfig):
     num_classes: int = 102
     task: Literal["Classification"] = "Classification"
     subtask: Literal["multiclass"] = "multiclass"
-    data_fraction: Optional[float] = 0.1
     augmentation: AugmentationConfig = Field(
         default_factory=lambda: AugmentationConfig(
             train_policy="dataset_specific",
@@ -190,7 +198,6 @@ class FGVCAircraftConfig(BaseDataConfig):
     num_classes: int = 100
     task: Literal["Classification"] = "Classification"
     subtask: Literal["multiclass"] = "multiclass"
-    data_fraction: Optional[float] = 0.1
     augmentation: AugmentationConfig = Field(
         default_factory=lambda: AugmentationConfig(
             train_policy="dataset_specific",
@@ -204,7 +211,6 @@ class DiabeticRetinaConfig(BaseDataConfig):
     num_classes: int = 5
     task: Literal["Classification"] = "Classification"
     subtask: Literal["multiclass"] = "multiclass"
-    data_fraction: Optional[float] = 0.1
     augmentation: AugmentationConfig = Field(
         default_factory=lambda: AugmentationConfig(
             train_policy="dataset_specific",
@@ -231,8 +237,23 @@ class GenericImageDatasetConfig(BaseDataConfig):
     val_split_name: str = Field(default="val", description="Split name used for the validation set.")
     test_split_name: str = Field(default="test", description="Split name used for the test set.")
     allowed_exts: tuple[str, ...] = Field(default=(".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"), description="File extensions considered valid image files.")
-    class_names: list[str] | None = Field(default=None, description="Optional explicit class-name ordering for folder-based classification.")
+    class_names: list[str] | None = Field(default=None, description="Optional explicit class-name ordering (folder names, or class names used as labels in JSON/CSV).")
     strict: bool = Field(default=True, description="Fail on missing files or malformed metadata instead of silently skipping bad entries.")
+    channels: Literal["rgb", "native"] = Field(
+        default="rgb",
+        description=(
+            "'rgb': images become 8-bit RGB (greyscale repeated, higher bit depths rescaled without clipping, more than "
+            "3 channels is an error). 'native': float32 (H, W, C) arrays with the stored channels; the augmentation "
+            "policy must accept arrays with that many channels."
+        ),
+    )
+    intensity: Literal["dtype", "minmax", "raw"] = Field(
+        default="dtype",
+        description=(
+            "Pixel value mapping: 'dtype' scales integer images from their dtype range to [0, 255] (floats unchanged), "
+            "'minmax' scales each image to [0, 255], 'raw' keeps the stored values (needs channels='native')."
+        ),
+    )
     augmentation: AugmentationConfig = Field(
         default_factory=lambda: AugmentationConfig(
             train_policy="default_2d_2",
@@ -249,6 +270,8 @@ class GenericImageDatasetConfig(BaseDataConfig):
                 raise ValueError("generic_image_dataset expects num_classes=1 for scalar regression targets.")
         elif self.subtask != "multiclass":
             raise ValueError("generic_image_dataset currently supports only subtask='multiclass' for Classification.")
+        if self.intensity == "raw" and self.channels != "native":
+            raise ValueError("intensity='raw' keeps values outside [0, 255] and needs channels='native'.")
         return self
 
 
@@ -288,17 +311,26 @@ class PrecomputedFeaturesConfig(BaseDataConfig):
     """Dataset config for training directly from extracted HDF5 feature files."""
 
     dataset: Literal["precomputed_features"] = "precomputed_features"
-    num_classes: int = Field(description="Number of target classes represented by the feature files.")
-    task: Literal["Classification"] = Field(default="Classification", description="Precomputed-feature training currently uses classification semantics.")
-    subtask: Literal["multiclass"] = Field(default="multiclass", description="Subtask type for precomputed-feature training.")
-    train_features_file: Path = Field(description="HDF5 file containing training features and labels.")
-    val_features_file: Path = Field(description="HDF5 file containing validation features and labels.")
-    test_features_file: Path | None = Field(default=None, description="Optional HDF5 file containing test features and labels.")
+    num_classes: int = Field(description="Number of target classes (multilabel: labels per sample; regression: number of targets, usually 1).")
+    task: Literal["Classification", "Regression"] = Field(default="Classification", description="Classification, or regression on float labels.")
+    subtask: Literal["multiclass", "multilabel", "regression"] = Field(
+        default="multiclass",
+        description="multiclass: labels (N,) class indices; multilabel: labels (N, num_classes) multi-hot; regression: float labels.",
+    )
+    train_features_file: Path = Field(description="HDF5 file containing training features and labels. May contain '{fold}', replaced by data.fold.")
+    val_features_file: Path = Field(description="HDF5 file containing validation features and labels. May contain '{fold}'.")
+    test_features_file: Path | None = Field(default=None, description="Optional HDF5 file containing test features and labels (no test loader without it). May contain '{fold}'.")
     preload: bool = Field(default=False, description="Load each feature file into memory once instead of reading it from disk for every sample.")
     standardize_features: bool = Field(
         default=False,
         description="Standardize every feature channel with the mean and std over all training instances (also applied to val and test).",
     )
+
+    @model_validator(mode="after")
+    def _validate_task_settings(self):
+        if (self.task == "Regression") != (self.subtask == "regression"):
+            raise ValueError("precomputed_features uses subtask='regression' exactly when task='Regression'.")
+        return self
 
 
 # ---------------------------------------------------------------------------

@@ -71,7 +71,10 @@ class _Run:
         self.head = _load_model(ckpt_path, state).head.eval()
         if not getattr(self.head, "consumes_raw_features", False):
             raise SkipRun(f"head {type(self.head).__name__} does not take bags: not a MIL run")
+        if getattr(data, "task", "Classification") != "Classification":
+            raise SkipRun(f"{data.task} run: explanations need a classification run")
         self.num_classes = int(data.num_classes)
+        self.multilabel = getattr(data, "subtask", None) == "multilabel"
         self.standardize = None
         if getattr(data, "standardize_features", False):  # recomputed from the training file, as the training run did
             mean, std = PrecomputedFeaturesDataset(map_path(data.train_features_file), **kwargs).compute_feature_stats()
@@ -105,12 +108,28 @@ class _Run:
             features = (features - self.standardize[0]) / self.standardize[1]
         return features, coords
 
-    def target(self, prediction: int, config: ExplainConfig) -> tuple[int, torch.Tensor]:
-        if config.target_class is not None:
-            target_class = config.target_class
+    def target(self, target_class: int, config: ExplainConfig) -> torch.Tensor:
+        """Weights of the explained score over the logits (multilabel: the label's logit alone)."""
+        return target_vector(self.num_classes, target_class, "none" if self.multilabel else config.contrast)
+
+    def prediction(self, logits: torch.Tensor, index: int, config: ExplainConfig) -> tuple[dict, float]:
+        """Prediction columns of one case (multilabel: of the explained label) and the faithfulness orientation."""
+        label = self.labels[index]
+        if self.multilabel:
+            probs = logits.sigmoid()
+            target_class = config.target_class if config.target_class is not None else int(probs.argmax())
+            p = float(probs[target_class])
+            prediction, label = int(p > 0.5), int(np.asarray(label).reshape(-1)[target_class])
+            row = {"label": label, "prediction": prediction, "correct": int(prediction == label),
+                   "prob_predicted": p if prediction else 1.0 - p, "target_class": target_class, "prob_target": p}
         else:
-            target_class = 1 if self.num_classes == 2 else prediction
-        return target_class, target_vector(self.num_classes, target_class, config.contrast)
+            probs = logits.softmax(dim=0)
+            prediction = int(probs.argmax())
+            target_class = config.target_class if config.target_class is not None else (1 if self.num_classes == 2 else prediction)
+            row = {"label": int(label), "prediction": prediction, "correct": int(prediction == int(label)),
+                   "prob_predicted": float(probs[prediction]), "target_class": target_class, "prob_target": float(probs[target_class])}
+        sign = faithfulness_sign(self.num_classes, config.contrast, row["prediction"], target_class, self.multilabel)
+        return row, sign
 
     def image_shape(self, case_id: str, boxes_extent=None) -> tuple[int, ...] | None:
         """Full-resolution image shape (level 0 of a slide); the mask's if there is no image, else the boxes' extent."""
@@ -143,29 +162,17 @@ def _explain_case(run: _Run, index: int, config: ExplainConfig) -> tuple[dict, d
     features, coords = run.bag(index)
     with torch.no_grad():
         logits = run.head(features).reshape(-1)
-    probs = logits.softmax(dim=0)
-    prediction = int(probs.argmax())
-    target_class, target = run.target(prediction, config)
+    prediction_row, sign = run.prediction(logits, index, config)
+    target = run.target(prediction_row["target_class"], config)
     relevances, info = explain_bag(run.head, features, target, tuple(config.methods), config.ig_steps)
 
-    row = {
-        "case_id": case_id,
-        "label": int(run.labels[index]),
-        "prediction": prediction,
-        "correct": int(prediction == run.labels[index]),
-        "prob_predicted": float(probs[prediction]),
-        "target_class": target_class,
-        "prob_target": float(probs[target_class]),
-        "score": info["score"],
-        "num_instances": len(features),
-    }
+    row = {"case_id": case_id, **prediction_row, "score": info["score"], "num_instances": len(features)}
     if "lrp" in relevances:
         row["lrp_bias"] = info["bias"]
         row["lrp_conservation_error"] = abs(float(relevances["lrp"].sum()) + info["bias"] - info["score"])
     for column in config.group_by:
         row[column] = run.case_table.get(case_id, {}).get(column, "")
     if config.faithfulness and len(features) > 1:
-        sign = faithfulness_sign(run.num_classes, config.contrast, prediction, target_class)
         results = faithfulness(run.head, features, target, relevances, config.faithfulness_steps, seed=index, sign=sign)
         for method, values in results.items():
             row.update({f"{method}_{k}": v for k, v in values.items()})
@@ -196,7 +203,7 @@ def _token_pass(run: _Run, index: int, config: ExplainConfig, row: dict, arrays:
     """
     case_id = run.case_ids[index]
     features, coords = run.bag(index)
-    _, target = run.target(row["prediction"], config)
+    target = run.target(row["target_class"], config)
     explained = run.head.explain_instances(features, target)
     lrp = explained["lrp"].numpy()
     if config.token_top_k is None:
@@ -254,7 +261,7 @@ def _input_pass(run: _Run, index: int, config: ExplainConfig, row: dict, arrays:
 
     case_id = run.case_ids[index]
     features, coords = run.bag(index)
-    _, target = run.target(row["prediction"], config)
+    target = run.target(row["target_class"], config)
     explained = run.head.explain_instances(features, target)
     lrp = explained["lrp"].numpy()
     stored = features if run.standardize is None else features * run.standardize[1] + run.standardize[0]

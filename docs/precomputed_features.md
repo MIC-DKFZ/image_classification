@@ -76,38 +76,63 @@ For bag-style data, the dataloader pads bags within a batch and returns:
 
 This is intended for bag-aware heads such as `clam`.
 
+Optional HDF5 datasets and loader options:
+
+- `case_ids`: shape `(B,)` (or `(N,)` for instance features), strings; one id per
+  sample/bag. When present they are exposed as `dataset.case_ids` and used by
+  the explanation and inference tools to name cases.
+- `data.preload true`: read each feature file into memory once instead of
+  reopening it for every sample. Samples are returned as copies, so in-place
+  changes of a sample never alter the cache.
+- `data.standardize_features true`: per-channel mean and std over all
+  training instances (float64 accumulation, std floored at `1e-6`) are
+  computed once and applied as `(x - mean) / std` to train, val and test.
+  With `preload` the cached arrays are standardised once; otherwise every
+  sample is standardised when it is read.
+
+Cross-validation folds: the feature file paths may contain `{fold}`, which is
+replaced by `data.fold` (`glovita_train` sets it for each of
+`training.cv_folds`), e.g. the `fold_<k>/train.h5` layout written by
+`glovita_extract_bags`:
+
+```bash
+--data.train_features_file /path/to/bags/fold_{fold}/train.h5 \
+--data.val_features_file /path/to/bags/fold_{fold}/val.h5 \
+--data.test_features_file /path/to/bags/test.h5
+```
+
+Without a `{fold}` placeholder only `data.fold` unset or `0` is accepted.
+Without `test_features_file` there is no test loader (`None`); the val file is
+never reused as test data.
+
 ## Training Examples
 
 ### Standard Classification On Feature Files
 
 ```bash
 glovita_train \
-  --data.dataset precomputed_features \
+  --dataloading.batch_size 512 \
+  data:precomputed_features_config \
   --data.data_root_dir . \
   --data.num_classes 1000 \
   --data.train_features_file /path/to/train_features.h5 \
   --data.val_features_file /path/to/val_features.h5 \
-  --model.encoder.encoder_type precomputed \
-  --model.encoder.feature_dim 1536 \
-  --model.head.head_type classification \
-  --dataloading.batch_size 512
+  model.encoder:precomputed_encoder_config --model.encoder.feature_dim 1536 \
+  model.head:classification_head_config
 ```
 
 ### MIL With CLAM On Bag Files
 
 ```bash
 glovita_train \
-  --data.dataset precomputed_features \
+  --dataloading.batch_size 8 \
+  data:precomputed_features_config \
   --data.data_root_dir . \
   --data.num_classes 2 \
   --data.train_features_file /path/to/train_bags.h5 \
   --data.val_features_file /path/to/val_bags.h5 \
-  --model.encoder.encoder_type precomputed \
-  --model.encoder.feature_dim 1024 \
-  --model.head.head_type clam \
-  --model.head.variant sb \
-  --model.head.instance_eval \
-  --dataloading.batch_size 8
+  model.encoder:precomputed_encoder_config --model.encoder.feature_dim 1024 \
+  model.head:clam_head_config --model.head.variant sb --model.head.instance_eval
 ```
 
 If a separate test file exists:
@@ -141,12 +166,11 @@ It supports:
 glovita_extract_features \
   --method joint \
   --output_dir ./precomputed_features \
-  --data.dataset cifar10 \
-  --data.data_root_dir ./data \
-  --model.encoder.encoder_type timm \
-  --model.encoder.type vit_base_patch16_224 \
-  --model.head.head_type classification \
-  --dataloading.batch_size 128
+  --dataloading.batch_size 128 \
+  data:cifar10_config --data.data_root_dir ./data \
+  model:model_config \
+  model.encoder:timm_encoder_config --model.encoder.type vit_base_patch16_224 \
+  model.head:classification_head_config
 ```
 
 ### Checkpoint Reconstruction Mode
@@ -169,7 +193,8 @@ In checkpoint mode, the script:
 
 Important extraction fields:
 
-- `method`
+- `method` (default: `joint` for token encoders, `avg` = the pooled features as
+  returned for all others)
   - `cls_token`
   - `avg`
   - `sum`
@@ -184,21 +209,29 @@ Important extraction fields:
 - `compression`
 - `output_dir`
 - `output_filename`
+- `overwrite` (an existing output file is an error without it)
 - `use_eval_transform_for_train`
 
 Notes:
 
-- `joint` corresponds to concatenated CLS-token + average patch-token features
+- `joint` corresponds to concatenated CLS-token + average patch-token features;
+  `cls_token` and `joint` need an encoder with a CLS token, and register tokens are
+  never pooled
 - `peft` defaults to `full_finetuning`
-- by default, extraction uses evaluation transforms for the train split as well,
-  so train feature extraction is deterministic
+- by default, extraction uses the evaluation transform for the train split as well
+  (`augmentation.train_uses_test_policy`), so train features are deterministic
+- every split is read in dataset order without shuffling or dropped batches; the
+  files store `case_ids` (dataset case ids, image paths relative to the image
+  folder, or indices), labels in their own type (class indices, multi-hot rows or
+  float targets) and the dataset, split, method, fold and checkpoint as attributes
+- a split the dataset does not have (e.g. no test split) is skipped with a message
 
 ## Output Filename Template
 
 If `--output_filename` is unset, the script uses:
 
 ```text
-agg_{method}_{model}_{dataset}_{split}_size{imgsize}_float{precision}.h5
+agg_{method}_{model}_{dataset}_fold{fold}_{source}_{split}_size{imgsize}_float{precision}.h5
 ```
 
 Supported placeholders:
@@ -206,10 +239,15 @@ Supported placeholders:
 - `method`
 - `model`
 - `dataset`
+- `fold`
+- `source` (`run<hash of the run directory>-<checkpoint>` or `pretrained`)
+- `run` (hash of the run directory)
 - `split`
 - `imgsize`
 - `precision`
 - `checkpoint`
+
+Two splits that map to the same file name are an error.
 
 ## Related Docs
 

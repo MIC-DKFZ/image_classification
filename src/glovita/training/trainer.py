@@ -5,24 +5,30 @@ Design principles:
   - All distributed / mixed-precision / gradient-accumulation concerns are
     handled by Accelerate; the rest of the code is plain PyTorch.
   - Experiment logging goes through a small backend-neutral abstraction.
-  - NaN detection replaces the old NaNLossCallback.
+  - Non-finite losses skip the optimizer step; training aborts after NAN_PATIENCE in a row.
 """
 from __future__ import annotations
 
 import json
 import math
+import os
+import random
 import sys
 import time
+import warnings
 from itertools import islice
 from pathlib import Path
 from typing import Optional
 
 import matplotlib.pyplot as plt
+import numpy as np
 import torch
 import torch.nn as nn
 from accelerate import Accelerator, DistributedDataParallelKwargs
-from tqdm import tqdm
+from accelerate.utils import broadcast_object_list, gather_object
+from torch.utils.data import DataLoader, IterableDataset, Subset, TensorDataset
 from torchmetrics import MetricCollection
+from tqdm import tqdm
 
 try:
     from rich.progress import (
@@ -37,13 +43,14 @@ try:
 except Exception:
     Progress = None
 
-from glovita.augmentation.mixup import mixup_criterion, mixup_data
+from glovita.augmentation.mixup import mixup_criterion, mixup_data, mixup_targets
 from glovita.metrics.balanced_accuracy import BalancedAccuracy
-from glovita.metrics.conf_mat import ConfusionMatrix
+from glovita.metrics.binary import BinaryAsTwoClass
+from glovita.metrics.conf_mat import ConfusionMatrix, MultilabelConfusionMatrix
 from glovita.models.peft.gps import maybe_apply_gps
 from glovita.models.peft.adalora import maybe_setup_adalora
 from glovita.configs.data import DataConfig
-from glovita.configs.task import TaskConfig
+from glovita.configs.task import TaskConfig, check_metrics_for_task, is_single_logit_binary
 from glovita.configs.training import TrainingConfig
 from glovita.logging.base import ExperimentLogger
 
@@ -52,8 +59,27 @@ from glovita.logging.base import ExperimentLogger
 # Metric builder
 # ---------------------------------------------------------------------------
 
+# logged metric names (without split prefix) per entry of task.metrics; f1_per_class expands to F1_class_<i>
+METRIC_KEYS: dict[str, tuple[str, ...]] = {
+    "acc": ("Accuracy",),
+    "balanced_acc": ("Balanced_Accuracy",),
+    "f1": ("F1",),
+    "pr": ("Precision", "Recall"),
+    "top5acc": ("Accuracy_top5",),
+    "auroc": ("AUROC",),
+    "ap": ("AP",),
+    "mse": ("MSE",),
+    "mae": ("MAE",),
+}
+LOWER_IS_BETTER = {"loss", "mse", "mae"}
+
+
 def build_metrics(task_config: TaskConfig, data_config: DataConfig, prefix: str) -> MetricCollection:
-    """Build a ``MetricCollection`` from the task + data configuration."""
+    """Build a ``MetricCollection`` from the task + data configuration.
+
+    Predictions passed to it are probabilities: softmax (multiclass), sigmoid per label (multilabel) or the sigmoid of
+    the single logit with shape (N,) (single-logit binary, ``num_classes == 1``); regression takes the raw outputs.
+    """
     from torchmetrics import (
         AUROC, Accuracy, AveragePrecision, F1Score,
         MeanAbsoluteError, MeanSquaredError, Precision, Recall,
@@ -62,59 +88,44 @@ def build_metrics(task_config: TaskConfig, data_config: DataConfig, prefix: str)
     num_classes = data_config.num_classes
     task = data_config.task
     subtask = data_config.subtask
-    metric_task = subtask  # "multiclass" | "multilabel"
+    check_metrics_for_task(task_config.metrics, task, subtask, num_classes)
     metrics_dict = {}
     # Inputs are already gathered via `gather_for_metrics`; torchmetrics must not sync them again.
     sync_kwargs = {"sync_on_compute": False}
 
     if task == "Classification":
+        binary = is_single_logit_binary(task, num_classes)
+        if binary:
+            cls_kwargs = {"task": "binary", **sync_kwargs}
+        else:
+            cls_kwargs = {"task": subtask, "num_classes": num_classes, "num_labels": num_classes, **sync_kwargs}
         if "acc" in task_config.metrics:
-            metrics_dict["Accuracy"] = Accuracy(
-                task=metric_task, num_classes=num_classes, num_labels=num_classes, **sync_kwargs
-            )
+            metrics_dict["Accuracy"] = Accuracy(**cls_kwargs)
         if "balanced_acc" in task_config.metrics:
-            if metric_task == "multilabel":
+            if binary or subtask == "multilabel":
                 metrics_dict["Balanced_Accuracy"] = BalancedAccuracy(
-                    num_classes=num_classes, task="multilabel", **sync_kwargs,
+                    num_classes=num_classes, task="binary" if binary else "multilabel", **sync_kwargs,
                 )
             else:
-                metrics_dict["Balanced_Accuracy"] = Accuracy(
-                    task=metric_task, num_classes=num_classes, num_labels=num_classes,
-                    average="macro", **sync_kwargs,
-                )
+                metrics_dict["Balanced_Accuracy"] = Accuracy(average="macro", **cls_kwargs)
         if "f1" in task_config.metrics:
-            metrics_dict["F1"] = F1Score(
-                task=metric_task, num_classes=num_classes, num_labels=num_classes,
-                average="macro", **sync_kwargs,
-            )
+            metrics_dict["F1"] = F1Score(average="macro", **cls_kwargs)
         if "f1_per_class" in task_config.metrics:
-            metrics_dict["F1_per_class"] = F1Score(
-                task=metric_task, num_classes=num_classes, num_labels=num_classes,
-                average=None, **sync_kwargs,
-            )
+            if binary:
+                metrics_dict["F1_per_class"] = BinaryAsTwoClass(
+                    F1Score(task="multiclass", num_classes=2, average=None, **sync_kwargs)
+                )
+            else:
+                metrics_dict["F1_per_class"] = F1Score(average=None, **cls_kwargs)
         if "pr" in task_config.metrics:
-            metrics_dict["Precision"] = Precision(
-                task=metric_task, num_classes=num_classes, num_labels=num_classes,
-                average="macro", **sync_kwargs,
-            )
-            metrics_dict["Recall"] = Recall(
-                task=metric_task, num_classes=num_classes, num_labels=num_classes,
-                average="macro", **sync_kwargs,
-            )
+            metrics_dict["Precision"] = Precision(average="macro", **cls_kwargs)
+            metrics_dict["Recall"] = Recall(average="macro", **cls_kwargs)
         if "top5acc" in task_config.metrics:
-            metrics_dict["Accuracy_top5"] = Accuracy(
-                task=metric_task, num_classes=num_classes, num_labels=num_classes,
-                top_k=5, **sync_kwargs,
-            )
+            metrics_dict["Accuracy_top5"] = Accuracy(top_k=min(5, num_classes), **cls_kwargs)
         if "auroc" in task_config.metrics:
-            metrics_dict["AUROC"] = AUROC(
-                task=metric_task, num_classes=num_classes, num_labels=num_classes,
-                average="macro", **sync_kwargs,
-            )
+            metrics_dict["AUROC"] = AUROC(average="macro", **cls_kwargs)
         if "ap" in task_config.metrics:
-            metrics_dict["AP"] = AveragePrecision(
-                task=metric_task, num_classes=num_classes, num_labels=num_classes, **sync_kwargs,
-            )
+            metrics_dict["AP"] = AveragePrecision(**cls_kwargs)
 
     elif task == "Regression":
         if "mse" in task_config.metrics:
@@ -123,6 +134,48 @@ def build_metrics(task_config: TaskConfig, data_config: DataConfig, prefix: str)
             metrics_dict["MAE"] = MeanAbsoluteError(**sync_kwargs)
 
     return MetricCollection(metrics_dict, prefix=prefix)
+
+
+def logged_metric_names(task_config: TaskConfig, data_config: DataConfig) -> list[str]:
+    """Logged metric names without split prefix, in the order of ``task_config.metrics``."""
+    names: list[str] = []
+    for metric in task_config.metrics:
+        if metric == "f1_per_class":
+            n = 2 if is_single_logit_binary(data_config.task, data_config.num_classes) else data_config.num_classes
+            names.extend(f"F1_class_{i}" for i in range(n))
+        else:
+            names.extend(METRIC_KEYS[metric])
+    return names
+
+
+def dataset_labels(dataset) -> np.ndarray:
+    """Labels of a training dataset: its ``.labels`` (also through ``Subset``), or the targets of a ``TensorDataset``."""
+    labels = getattr(dataset, "labels", None)
+    if labels is not None:
+        return np.asarray(labels)
+    if isinstance(dataset, Subset):
+        return dataset_labels(dataset.dataset)[np.asarray(dataset.indices)]
+    if isinstance(dataset, TensorDataset) and len(dataset.tensors) >= 2:
+        return dataset.tensors[1].cpu().numpy()
+    raise ValueError(
+        f"'balanced' loss weights need the training dataset to expose `.labels`; {type(dataset).__name__} does not."
+    )
+
+
+def balanced_class_weights(labels: np.ndarray, num_classes: int) -> torch.Tensor:
+    """sklearn-style n_samples / (num_classes * n_samples_of_class); classes absent from training count once."""
+    counts = np.bincount(labels.astype(np.int64).reshape(-1), minlength=num_classes)[:num_classes]
+    if (counts == 0).any():
+        warnings.warn(f"Classes {np.flatnonzero(counts == 0).tolist()} have no training samples; their balanced weight assumes one.")
+    return torch.tensor(len(labels) / (num_classes * np.maximum(counts, 1)), dtype=torch.float32)
+
+
+def balanced_pos_weight(labels: np.ndarray, num_labels: int) -> torch.Tensor:
+    """n_negative / n_positive per label (labels absent or always present count one sample)."""
+    labels = labels.reshape(len(labels), -1)[:, :num_labels].astype(np.float64)
+    positives = labels.sum(axis=0)
+    negatives = len(labels) - positives
+    return torch.tensor(np.maximum(negatives, 1) / np.maximum(positives, 1), dtype=torch.float32)
 
 
 # ---------------------------------------------------------------------------
@@ -134,11 +187,11 @@ class Trainer:
 
     Usage::
 
-        trainer = Trainer(training_cfg, task_cfg, data_cfg, optimizer_cfg)
+        trainer = Trainer(training_cfg, task_cfg, data_cfg, log_dir, logger)
         model = trainer.fit(model, optimizer, scheduler, train_loader, val_loader)
     """
 
-    NAN_PATIENCE = 3  # consecutive NaN/Inf batches before aborting
+    NAN_PATIENCE = 3  # consecutive non-finite losses before aborting
 
     def __init__(
         self,
@@ -158,6 +211,7 @@ class Trainer:
             "train": [],
             "val": [],
         }
+        task_config.check_against_data(data_config.task, data_config.subtask, data_config.num_classes)
 
         kwargs_handlers = []
         if training_config.ddp_find_unused_parameters:
@@ -168,42 +222,38 @@ class Trainer:
             kwargs_handlers=kwargs_handlers,
         )
 
-        # Criterion
-        subtask = data_config.subtask
         task = data_config.task
-        if task == "Classification":
-            if subtask == "multiclass":
-                self.criterion = nn.CrossEntropyLoss(
-                    label_smoothing=task_config.label_smoothing
-                )
-            else:
-                self.criterion = nn.BCEWithLogitsLoss()
-        else:
-            self.criterion = nn.MSELoss()
+        self._binary = is_single_logit_binary(task, data_config.num_classes)
+        self._bce = task == "Classification" and (self._binary or data_config.subtask == "multilabel")
+
+        # Criterion ('balanced' weights are computed from the training labels in fit())
+        self.criterion = self._build_criterion()
 
         # Metrics (moved to device later in fit())
         self.train_metrics = build_metrics(task_config, data_config, prefix="train_")
         self.val_metrics = build_metrics(task_config, data_config, prefix="val_")
 
         # Optional confusion matrix / scatter tracking
-        self.val_conf_mat: Optional[ConfusionMatrix] = None
-        self.train_conf_mat: Optional[ConfusionMatrix] = None
+        self.val_conf_mat: Optional[ConfusionMatrix | MultilabelConfusionMatrix] = None
+        self.train_conf_mat: Optional[ConfusionMatrix | MultilabelConfusionMatrix] = None
         if task == "Classification":
             if task_config.result_plot in ("val", "all"):
-                self.val_conf_mat = ConfusionMatrix(num_classes=data_config.num_classes)
+                self.val_conf_mat = self._build_conf_mat()
             if task_config.result_plot == "all":
-                self.train_conf_mat = ConfusionMatrix(num_classes=data_config.num_classes)
+                self.train_conf_mat = self._build_conf_mat()
 
-        # Regression scatter state
-        self.val_preds: list = []
-        self.val_labels: list = []
-        self.train_preds: list = []
-        self.train_labels: list = []
+        # Regression scatter state (collected on the main process only)
+        self.val_preds: list[torch.Tensor] = []
+        self.val_labels: list[torch.Tensor] = []
+        self.train_preds: list[torch.Tensor] = []
+        self.train_labels: list[torch.Tensor] = []
 
-        # Best-checkpoint tracking: choose a logged validation metric key
-        # explicitly when provided, otherwise fall back to the first logged one.
-        self._best_metric_key = training_config.best_checkpoint_metric
+        # Best-checkpoint tracking
+        self._best_metric_key = self._resolve_best_metric_key()
+        self._best_higher_is_better = self._best_metric_key[len("val_"):].casefold() not in LOWER_IS_BETTER
         self._best_val_metric: float | None = None
+        self._scheduler = None
+        self._train_loader = None
 
     # ------------------------------------------------------------------
     # Public API
@@ -216,18 +266,42 @@ class Trainer:
         scheduler,
         train_loader,
         val_loader,
+        resume_from: Path | None = None,
     ) -> nn.Module:
-        """Train *model* and return the trained model."""
+        """Train *model* and return the trained model.
+
+        ``resume_from``: a last.pt written by this trainer; training continues after its epoch with the saved model,
+        optimizer, scheduler, grad-scaler, best-metric and RNG states.
+        """
+        if self.task.class_weights == "balanced" or self.task.pos_weight == "balanced":
+            self.criterion = self._build_criterion(train_loader.dataset)
+        self.criterion = self.criterion.to(self.accelerator.device)
+        if self.accelerator.is_main_process:
+            self.log_dir.mkdir(parents=True, exist_ok=True)
 
         # Compile before prepare so Accelerate wraps the compiled model
         if self.cfg.compile:
             model = torch.compile(model, mode="default")
 
+        # A fixed subset of the validation set for per-epoch validation; the full set for the final validation.
+        full_val_loader = val_loader
+        epoch_val_loader = None
+        if self.cfg.val_steps_per_epoch is not None:
+            epoch_val_loader = self._val_subset_loader(val_loader, self.cfg.val_steps_per_epoch)
+
         # Accelerate takes ownership of distribution / device placement.
         # The scheduler is not prepared: a prepared scheduler steps num_processes times per call.
-        model, optimizer, train_loader, val_loader = (
-            self.accelerator.prepare(model, optimizer, train_loader, val_loader)
+        model, optimizer, train_loader, full_val_loader = (
+            self.accelerator.prepare(model, optimizer, train_loader, full_val_loader)
         )
+        if epoch_val_loader is not None:
+            epoch_val_loader = self.accelerator.prepare(epoch_val_loader)
+            self._val_max_batches = None
+        else:
+            epoch_val_loader = full_val_loader
+            self._val_max_batches = self.cfg.val_steps_per_epoch
+        self._scheduler = scheduler
+        self._train_loader = train_loader
 
         maybe_apply_gps(
             model=model,
@@ -252,28 +326,32 @@ class Trainer:
         if self.train_conf_mat is not None:
             self.train_conf_mat = self.train_conf_mat.to(device)
 
-        # Optional sanity val
-        if self.cfg.num_sanity_val_steps > 0:
+        start_epoch = 0
+        if resume_from is not None:
+            start_epoch = self._load_training_state(Path(resume_from), model, optimizer, scheduler, train_loader)
+
+        # Optional sanity val (its results are discarded)
+        if self.cfg.num_sanity_val_steps > 0 and start_epoch < self.cfg.epochs:
             self._val_epoch(
                 model,
                 optimizer,
-                val_loader,
+                epoch_val_loader,
                 epoch=-1,
                 sanity_steps=self.cfg.num_sanity_val_steps,
             )
 
-        for epoch in range(self.cfg.epochs):
+        for epoch in range(start_epoch, self.cfg.epochs):
             self._train_epoch(model, optimizer, train_loader, epoch)
-            self._val_epoch(model, optimizer, val_loader, epoch)
+            self._val_epoch(model, optimizer, epoch_val_loader, epoch)
             if scheduler is not None:
                 scheduler.step()
-            if self.cfg.enable_checkpointing and self.accelerator.is_main_process:
-                self._save_checkpoint(model, optimizer, epoch, is_best=False)
+            if self.cfg.enable_checkpointing:
+                self._save_last_checkpoint(model, optimizer, epoch)
 
         if self.cfg.val_steps_per_epoch is not None:
-            self._final_val(model, optimizer, val_loader)
+            self._final_val(model, optimizer, full_val_loader)
 
-        return self.accelerator.unwrap_model(model)
+        return self._unwrap(model)
 
     # ------------------------------------------------------------------
     # Internal loop methods
@@ -287,16 +365,15 @@ class Trainer:
         epoch: int,
     ) -> None:
         model.train()
-        total_loss = 0.0
+        total_loss = torch.zeros((), device=self.accelerator.device)
+        total_samples = 0
         nan_count = 0
-        num_batches = 0
-        mode = self.task.metric_computation_mode
 
         max_batches = None
         if self.cfg.train_steps_per_epoch is not None:
             max_batches = self.cfg.train_steps_per_epoch * self.cfg.gradient_accumulation_steps
-            if hasattr(loader, "set_epoch"):
-                loader.set_epoch(epoch)
+        if hasattr(loader, "set_epoch"):
+            loader.set_epoch(epoch)
 
         pbar = self._make_progress(
             loader,
@@ -308,86 +385,40 @@ class Trainer:
 
         for x, y in pbar:
             with self.accelerator.accumulate(model):
-                if self.task.mixup:
-                    if not torch.is_tensor(x):
-                        raise ValueError("Mixup currently only supports tensor inputs, not MIL bag dictionaries.")
-                    x_mix, targets_a, targets_b, lam = mixup_data(x, y, alpha=self.task.mixup_alpha)
-                    y_hat = model(x_mix)
-                    loss = mixup_criterion(self.criterion, y_hat, targets_a, targets_b, lam)
-                else:
-                    y_hat = model(x, target=y)
-                    if self.data.num_classes == 1:
-                        y_hat = y_hat.view(-1)
-                    target = y.float() if self.data.subtask == "multilabel" else y
-                    loss = self.criterion(y_hat, target)
-                    aux_loss = self._get_model_aux_loss(model)
-                    if aux_loss is not None:
-                        loss = loss + aux_loss
+                y_hat, loss = self._forward_loss(model, x, y, mixup=self.task.mixup)
 
-                # NaN / Inf detection (replaces NaNLossCallback)
-                loss_scalar = float(loss.detach())
-                if math.isnan(loss_scalar) or math.isinf(loss_scalar):
+                # Non-finite loss: skip this step on every process (no backward, no optimizer step)
+                if not self._all_finite(loss):
                     nan_count += 1
+                    optimizer.zero_grad()
                     if nan_count >= self.NAN_PATIENCE:
                         raise RuntimeError(
                             f"Loss has been NaN/Inf for {self.NAN_PATIENCE} consecutive "
                             "batches — aborting training."
                         )
-                else:
-                    nan_count = 0
+                    self.accelerator.print(f"Non-finite loss in epoch {epoch + 1}; skipping this optimizer step.")
+                    continue
+                nan_count = 0
 
                 self.accelerator.backward(loss)
-                if self.cfg.gradient_clip_val is not None:
+                # clip only the accumulated gradient, right before the real optimizer step
+                if self.cfg.gradient_clip_val is not None and self.accelerator.sync_gradients:
                     self.accelerator.clip_grad_norm_(
                         model.parameters(), self.cfg.gradient_clip_val
                     )
                 optimizer.step()
                 optimizer.zero_grad()
 
-            total_loss += loss.detach().float()
+            batch_size = _batch_size(y)
+            total_loss += loss.detach().float() * batch_size
+            total_samples += batch_size
 
-            gathered_y_hat, gathered_y = self._gather_for_metrics(y_hat, y)
-            if mode == "stepwise":
-                self._update_metrics(
-                    self.train_metrics,
-                    gathered_y_hat,
-                    gathered_y,
-                    self.train_conf_mat,
-                )
-                if self.task.result_plot == "all" and self.data.task == "Regression":
-                    self.train_preds.extend(gathered_y_hat.detach().cpu().tolist())
-                    self.train_labels.extend(gathered_y.detach().cpu().tolist())
-            else:
-                self.train_metrics.update(gathered_y_hat, gathered_y)
+            self._update_split("train", y_hat, y)
 
-            # computing the metrics is expensive (whole epoch so far), so only when the bar shows them
             if _wants_postfix(pbar):
                 pbar.set_postfix(**self._progress_postfix(loss, self.train_metrics, split="train"))
 
-            num_batches += 1
-
-        avg_loss = (total_loss / num_batches).item()
-
-        if self.accelerator.is_main_process:
-            log_dict = {"train_loss": avg_loss, "epoch": epoch}
-            if mode == "epochwise":
-                log_dict.update(self._compute_and_reset(self.train_metrics))
-                if self.train_conf_mat is not None:
-                    self.train_conf_mat.log_to_logger("train", self.logger, step=epoch)
-                    self.train_conf_mat.reset()
-                if self.data.task == "Regression" and self.train_preds:
-                    self._log_scatter("Train", self.train_labels, self.train_preds, step=epoch)
-                    self.train_preds, self.train_labels = [], []
-            else:
-                # stepwise: metrics already computed per-step; log epoch summary
-                log_dict.update(self._compute_and_reset(self.train_metrics))
-                if self.train_conf_mat is not None:
-                    self.train_conf_mat.log_to_logger("train", self.logger, step=epoch)
-                    self.train_conf_mat.reset()
-            self.logger.log_metrics(log_dict, step=epoch)
-            self._append_local_metrics("train", log_dict)
-        else:
-            self.train_metrics.reset()
+        self._finish_split("train", epoch, total_loss, total_samples)
 
     def _val_epoch(
         self,
@@ -399,10 +430,11 @@ class Trainer:
         final: bool = False,
     ) -> None:
         model.eval()
-        total_loss = 0.0
-        num_batches = 0
-        mode = self.task.metric_computation_mode
-        max_batches = None if final else self.cfg.val_steps_per_epoch
+        total_loss = torch.zeros((), device=self.accelerator.device)
+        total_samples = 0
+        max_batches = None if final else getattr(self, "_val_max_batches", self.cfg.val_steps_per_epoch)
+        if sanity_steps > 0:
+            max_batches = sanity_steps if max_batches is None else min(max_batches, sanity_steps)
 
         with torch.no_grad():
             pbar = self._make_progress(
@@ -413,114 +445,231 @@ class Trainer:
                 max_steps=max_batches,
             )
 
-            for step, (x, y) in enumerate(pbar):
-                if sanity_steps > 0 and step >= sanity_steps:
-                    break
+            for x, y in pbar:
+                y_hat, loss = self._forward_loss(model, x, y)
+                batch_size = _batch_size(y)
+                total_loss += loss.detach().float() * batch_size
+                total_samples += batch_size
 
-                y_hat = model(x, target=y)
-                if self.data.num_classes == 1:
-                    y_hat = y_hat.view(-1)
-                target = y.float() if self.data.subtask == "multilabel" else y
-                loss = self.criterion(y_hat, target)
-                aux_loss = self._get_model_aux_loss(model)
-                if aux_loss is not None:
-                    loss = loss + aux_loss
-                total_loss += loss.detach().float()
-
-                gathered_y_hat, gathered_y = self._gather_for_metrics(y_hat, y)
-                if mode == "stepwise":
-                    self._update_metrics(
-                        self.val_metrics,
-                        gathered_y_hat,
-                        gathered_y,
-                        self.val_conf_mat,
-                    )
-                    if self.task.result_plot in ("val", "all") and self.data.task == "Regression":
-                        self.val_preds.extend(gathered_y_hat.detach().cpu().tolist())
-                        self.val_labels.extend(gathered_y.detach().cpu().tolist())
-                else:
-                    self.val_metrics.update(gathered_y_hat, gathered_y)
-                    if self.val_conf_mat is not None:
-                        self.val_conf_mat.update(gathered_y_hat, gathered_y)
+                self._update_split("val", y_hat, y)
 
                 if _wants_postfix(pbar):
                     pbar.set_postfix(**self._progress_postfix(loss, self.val_metrics, split="val"))
 
-                num_batches += 1
-
         if sanity_steps > 0:
-            self.val_metrics.reset()
+            self._reset_split("val")
             return
 
-        avg_loss = (total_loss / num_batches).item()
+        log_dict = self._finish_split("val", epoch, total_loss, total_samples, final=final)
+        if final or not self.accelerator.is_main_process or log_dict is None:
+            return
 
-        if final:
-            if self.accelerator.is_main_process:
-                log_dict = {"val_loss": avg_loss, **self._compute_and_reset(self.val_metrics)}
+        # Save best checkpoint when the selected validation metric improves.
+        value = log_dict.get(self._best_metric_key)
+        if self.cfg.enable_checkpointing and value is not None and not math.isnan(value):
+            is_best = (
+                self._best_val_metric is None
+                or (self._best_higher_is_better and value > self._best_val_metric)
+                or (not self._best_higher_is_better and value < self._best_val_metric)
+            )
+            if is_best:
+                self._best_val_metric = value
+                self._write_checkpoint(self._checkpoint_state(model, optimizer, epoch), "best.pt")
+
+    # ------------------------------------------------------------------
+    # Loss
+    # ------------------------------------------------------------------
+
+    def _build_criterion(self, train_dataset=None) -> nn.Module:
+        data, task = self.data, self.task
+        if data.task != "Classification":
+            return nn.MSELoss()
+        if self._bce:
+            pos_weight = None
+            if task.pos_weight == "balanced":
+                if train_dataset is not None:
+                    pos_weight = balanced_pos_weight(dataset_labels(train_dataset), data.num_classes)
+            elif task.pos_weight is not None:
+                values = task.pos_weight if isinstance(task.pos_weight, list) else [task.pos_weight]
+                pos_weight = torch.tensor(values, dtype=torch.float32)
+            if pos_weight is not None and self._binary:
+                pos_weight = pos_weight.reshape(-1)[:1]
+            return nn.BCEWithLogitsLoss(pos_weight=pos_weight)
+        weight = None
+        if task.class_weights == "balanced":
+            if train_dataset is not None:
+                weight = balanced_class_weights(dataset_labels(train_dataset), data.num_classes)
+        elif task.class_weights is not None:
+            weight = torch.tensor(task.class_weights, dtype=torch.float32)
+        return nn.CrossEntropyLoss(weight=weight, label_smoothing=task.label_smoothing)
+
+    def _loss_logits(self, y_hat: torch.Tensor) -> torch.Tensor:
+        y_hat = y_hat.float()
+        return y_hat.reshape(-1) if self.data.num_classes == 1 else y_hat
+
+    def _loss_targets(self, y: torch.Tensor, logits: torch.Tensor) -> torch.Tensor:
+        if self.data.task == "Classification" and not self._bce:
+            return y.long()
+        return y.reshape(logits.shape).to(logits.dtype)
+
+    def _loss(self, logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        smoothing = self.task.label_smoothing
+        if self._bce and smoothing > 0:
+            target = target * (1 - smoothing) + 0.5 * smoothing
+        return self.criterion(logits, target)
+
+    def _forward_loss(self, model: nn.Module, x, y: torch.Tensor, mixup: bool = False):
+        """Forward pass and loss (incl. the model's auxiliary loss); with mixup on tensor inputs only."""
+        if mixup:
+            if not torch.is_tensor(x):
+                raise ValueError("Mixup currently only supports tensor inputs, not MIL bag dictionaries.")
+            x, y_a, y_b, lam = mixup_data(x, y, alpha=self.task.mixup_alpha)
+            y_hat = model(x, target=y_a if lam >= 0.5 else y_b)
+            logits = self._loss_logits(y_hat)
+            t_a, t_b = self._loss_targets(y_a, logits), self._loss_targets(y_b, logits)
+            if self._bce:
+                loss = self._loss(logits, mixup_targets(t_a, t_b, lam))
+            else:
+                loss = mixup_criterion(self._loss, logits, t_a, t_b, lam)
+        else:
+            y_hat = model(x, target=y)
+            logits = self._loss_logits(y_hat)
+            loss = self._loss(logits, self._loss_targets(y, logits))
+        aux_loss = self._get_model_aux_loss(model)
+        if aux_loss is not None:
+            loss = loss + aux_loss
+        return y_hat, loss
+
+    def _loss_for_calibration(self, outputs: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        logits = self._loss_logits(outputs)
+        return self._loss(logits, self._loss_targets(targets, logits))
+
+    def _all_finite(self, loss: torch.Tensor) -> bool:
+        """Whether the loss is finite on every process (so that all of them skip the same steps)."""
+        bad = (~torch.isfinite(loss.detach())).float().reshape(1)
+        if self.accelerator.num_processes > 1:
+            bad = self.accelerator.reduce(bad, reduction="sum")
+        return float(bad.item()) == 0.0
+
+    # ------------------------------------------------------------------
+    # Metrics, plots and logging
+    # ------------------------------------------------------------------
+
+    def _build_conf_mat(self):
+        if self.data.subtask == "multilabel" and not self._binary:
+            return MultilabelConfusionMatrix(num_labels=self.data.num_classes)
+        return ConfusionMatrix(num_classes=2 if self._binary else self.data.num_classes)
+
+    def _split_state(self, split: str):
+        if split == "train":
+            return self.train_metrics, self.train_conf_mat, self.train_preds, self.train_labels
+        return self.val_metrics, self.val_conf_mat, self.val_preds, self.val_labels
+
+    def _wants_scatter(self, split: str) -> bool:
+        if self.data.task != "Regression":
+            return False
+        return self.task.result_plot == "all" or (split == "val" and self.task.result_plot == "val")
+
+    def _update_split(self, split: str, y_hat: torch.Tensor, y: torch.Tensor) -> None:
+        metrics, conf_mat, preds, labels = self._split_state(split)
+        gathered_y_hat, gathered_y = self._gather_for_metrics(y_hat, y)
+        metrics.update(gathered_y_hat, gathered_y)
+        if conf_mat is not None:
+            conf_mat.update((gathered_y_hat >= 0.5).long() if self._binary else gathered_y_hat, gathered_y)
+        if self._wants_scatter(split) and self.accelerator.is_main_process:
+            preds.append(gathered_y_hat.reshape(-1).cpu())
+            labels.append(gathered_y.reshape(-1).float().cpu())
+
+    def _reset_split(self, split: str) -> None:
+        metrics, conf_mat, preds, labels = self._split_state(split)
+        metrics.reset()
+        if conf_mat is not None:
+            conf_mat.reset()
+        preds.clear()
+        labels.clear()
+
+    def _finish_split(
+        self,
+        split: str,
+        epoch: int,
+        total_loss: torch.Tensor,
+        total_samples: int,
+        final: bool = False,
+    ) -> dict | None:
+        """Reduce the sample-weighted loss over processes, log loss, metrics and plots (main process), reset state."""
+        loss_sum, samples = self._reduce_sum(total_loss, total_samples)
+        log_dict: dict | None = None
+        if self.accelerator.is_main_process:
+            metrics, conf_mat, preds, labels = self._split_state(split)
+            if samples == 0:
+                warnings.warn(f"The {split} loader yielded no batches in epoch {epoch + 1}; nothing to evaluate.")
+                log_dict = {f"{split}_loss": float("nan")}
+            else:
+                log_dict = {f"{split}_loss": loss_sum / samples, **self._compute_metrics(metrics)}
+                step = epoch if not final else self.cfg.epochs - 1
+                prefix = "final_val" if final else split
+                if conf_mat is not None:
+                    conf_mat.log_to_logger(prefix, self.logger, step=step)
+                if preds:
+                    self._log_scatter(prefix.replace("_", " ").title(), torch.cat(labels).tolist(), torch.cat(preds).tolist(), step=step)
+            if final:
                 log_dict = {f"final_{key}": value for key, value in log_dict.items()}
                 self.logger.log_metrics(log_dict, step=epoch)
                 (self.log_dir / "final_val_metrics.json").write_text(json.dumps(log_dict, indent=2))
             else:
-                self.val_metrics.reset()
-            if self.val_conf_mat is not None:
-                self.val_conf_mat.reset()
-            return
+                log_dict["epoch"] = epoch
+                self.logger.log_metrics(log_dict, step=epoch)
+                self._append_local_metrics(split, log_dict)
+        self._reset_split(split)
+        return log_dict
 
-        if self.accelerator.is_main_process:
-            log_dict = {"val_loss": avg_loss, "epoch": epoch}
-            metric_values = self._compute_and_reset(self.val_metrics)
-            log_dict.update(metric_values)
-            if self.val_conf_mat is not None:
-                self.val_conf_mat.log_to_logger("val", self.logger, step=epoch)
-                self.val_conf_mat.reset()
-            if self.data.task == "Regression" and self.val_preds:
-                self._log_scatter("Val", self.val_labels, self.val_preds, step=epoch)
-                self.val_preds, self.val_labels = [], []
-            self.logger.log_metrics(log_dict, step=epoch)
-            self._append_local_metrics("val", log_dict)
+    def _reduce_sum(self, total_loss: torch.Tensor, total_samples: int) -> tuple[float, int]:
+        stats = torch.stack([total_loss.float().reshape(()), torch.tensor(float(total_samples), device=total_loss.device)])
+        if self.accelerator.num_processes > 1:
+            stats = self.accelerator.reduce(stats, reduction="sum")
+        return float(stats[0]), int(round(float(stats[1])))
 
-            # Save best checkpoint when the selected validation metric improves.
-            if self.cfg.enable_checkpointing and metric_values:
-                metric_key = self._best_metric_key or next(iter(metric_values))
-                if metric_key not in metric_values:
-                    available = ", ".join(metric_values.keys())
-                    raise KeyError(
-                        f"training.best_checkpoint_metric={metric_key!r} was not found in "
-                        f"the logged validation metrics. Available metrics: {available}"
+    def _compute_metrics(self, metrics: MetricCollection) -> dict:
+        result = {}
+        if not len(metrics):
+            return result
+        raw = metrics.compute()
+        for k, v in raw.items():
+            if k.endswith("F1_per_class"):
+                for i, val in enumerate(v.reshape(-1)):
+                    result[k.replace("F1_per_class", f"F1_class_{i}")] = (
+                        val.item() if not torch.isnan(val) else 0.0
                     )
-                primary_val = metric_values[metric_key]
-                higher_is_better = metric_key.casefold() not in {"mse", "mae"}
-                if isinstance(primary_val, float):
-                    is_best = (
-                        self._best_val_metric is None
-                        or (higher_is_better and primary_val > self._best_val_metric)
-                        or (not higher_is_better and primary_val < self._best_val_metric)
-                    )
-                    if is_best:
-                        self._best_val_metric = primary_val
-                        self._save_checkpoint(model, optimizer, epoch, is_best=True)
-        else:
-            self.val_metrics.reset()
+            else:
+                result[k] = v.item() if hasattr(v, "item") else float(v)
+        return result
 
-    # ------------------------------------------------------------------
-    # Helpers
-    # ------------------------------------------------------------------
+    def _compute_and_reset(self, metrics: MetricCollection) -> dict:
+        result = self._compute_metrics(metrics)
+        metrics.reset()
+        return result
 
-    def _final_val(self, model: nn.Module, optimizer: torch.optim.Optimizer, val_loader) -> None:
-        best_path = self.log_dir / "checkpoints" / "best.pt"
-        self.accelerator.wait_for_everyone()
-        if self.cfg.enable_checkpointing and best_path.exists():
-            state = torch.load(best_path, map_location="cpu")
-            self.accelerator.unwrap_model(model).load_state_dict(state["model"])
-            self.accelerator.print(f"Final validation with {best_path} (epoch {state['epoch']}).")
-        else:
-            self.accelerator.print("No best.pt found; final validation uses the last model state.")
-        self._val_epoch(model, optimizer, val_loader, epoch=self.cfg.epochs - 1, final=True)
-
-    def _update_metrics(self, metrics, y_hat, y, conf_mat=None):
-        metrics.update(y_hat, y)
-        if conf_mat is not None:
-            conf_mat.update(y_hat, y)
+    def _resolve_best_metric_key(self) -> str:
+        """Logged validation key ('val_<name>') that selects best.pt; validated against the configured metrics."""
+        names = logged_metric_names(self.task, self.data)
+        requested = self.cfg.best_checkpoint_metric
+        if requested is None:
+            scalar = [name for name in names if not name.startswith("F1_class_")]
+            return f"val_{(scalar or ['loss'])[0]}"
+        lookup = {name.casefold(): name for name in [*names, "loss"]}
+        for metric in self.task.metrics:  # config names such as 'f1' or 'balanced_acc'
+            if metric in METRIC_KEYS:
+                lookup.setdefault(metric.casefold(), METRIC_KEYS[metric][0])
+        bare = requested.casefold()
+        if bare.startswith("val_"):
+            bare = bare[len("val_"):]
+        if bare not in lookup:
+            available = ", ".join(f"val_{name}" for name in [*names, "loss"])
+            raise ValueError(
+                f"training.best_checkpoint_metric={requested!r} is not a logged validation metric of task.metrics="
+                f"{self.task.metrics}. Available (with or without 'val_'): {available}"
+            )
+        return f"val_{lookup[bare]}"
 
     def _append_local_metrics(self, split: str, metrics: dict[str, float | int]) -> None:
         payload: dict[str, float | int] = {}
@@ -545,9 +694,12 @@ class Trainer:
         aux_loss = getattr(model, "latest_aux_loss", None)
         if aux_loss is not None:
             return aux_loss
-        wrapped = getattr(model, "module", None)
-        if wrapped is not None:
-            return getattr(wrapped, "latest_aux_loss", None)
+        for attr in ("module", "_orig_mod"):
+            wrapped = getattr(model, attr, None)
+            if wrapped is not None:
+                aux_loss = self._get_model_aux_loss(wrapped)
+                if aux_loss is not None:
+                    return aux_loss
         return None
 
     def _gather_for_metrics(
@@ -555,29 +707,21 @@ class Trainer:
         y_hat: torch.Tensor,
         y: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        y_hat = y_hat.detach()
-        if self.data.task == "Classification" and y_hat.ndim == 2:
-            if self.data.subtask == "multilabel":
-                y_hat = y_hat.float().sigmoid()
+        y_hat = y_hat.detach().float()
+        y = y.detach()
+        if self.data.task == "Classification":
+            if self._binary:
+                y_hat, y = y_hat.reshape(-1).sigmoid(), y.reshape(-1)
+            elif self.data.subtask == "multilabel":
+                y_hat = y_hat.sigmoid()
             else:
-                y_hat = y_hat.float().softmax(dim=1)
+                y_hat = y_hat.softmax(dim=1)
+            y = y.long()
+        elif self.data.num_classes == 1:
+            y_hat, y = y_hat.reshape(-1), y.reshape(-1).float()
         gathered_y_hat = self.accelerator.gather_for_metrics(y_hat)
-        gathered_y = self.accelerator.gather_for_metrics(y.detach())
+        gathered_y = self.accelerator.gather_for_metrics(y)
         return gathered_y_hat, gathered_y
-
-    def _compute_and_reset(self, metrics: MetricCollection) -> dict:
-        result = {}
-        raw = metrics.compute()
-        for k, v in raw.items():
-            if k.endswith("F1_per_class"):
-                for i, val in enumerate(v):
-                    result[k.replace("F1_per_class", f"F1_class_{i}")] = (
-                        val.item() if not torch.isnan(val) else 0.0
-                    )
-            else:
-                result[k] = v.item() if hasattr(v, "item") else float(v)
-        metrics.reset()
-        return result
 
     def _make_progress(
         self,
@@ -595,7 +739,7 @@ class Trainer:
             pbar = tqdm(iterable, desc=desc, disable=False, dynamic_ncols=True, total=total)
             if self.cfg.cluster_progress_bar:
                 return _ThrottledTqdm(pbar, total=total)
-            return pbar
+            return _TimedTqdm(pbar)
         return _RichProgress(iterable, desc=desc, total=total, style=rich_style, split=split)
 
     def _progress_postfix(
@@ -608,6 +752,9 @@ class Trainer:
         if not self.accelerator.is_local_main_process:
             return {}
         postfix = {"split": split, "loss": f"{loss.item():.4f}"}
+        # running metrics over the epoch so far only in stepwise mode: they can be expensive (e.g. AUROC)
+        if self.task.metric_computation_mode != "stepwise" or not len(metrics):
+            return postfix
         try:
             raw = metrics.compute()
         except Exception:
@@ -641,11 +788,93 @@ class Trainer:
         self.logger.log_figure(f"{split}_Scatterplot", figure, step=step)
         plt.close(figure)
 
-    def _loss_for_calibration(self, outputs: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-        if self.data.num_classes == 1:
-            outputs = outputs.view(-1)
-        target = targets.float() if self.data.subtask == "multilabel" else targets
-        return self.criterion(outputs, target)
+    def _val_subset_loader(self, loader, batches_per_process: int):
+        """A loader over a fixed random subset (seed 0) of ``batches_per_process`` batches per process.
+
+        Returns None when the full set is not larger, or when the loader cannot be rebuilt over a subset (custom batch
+        samplers, iterable datasets); the per-epoch validation then uses the first batches of the full loader.
+        """
+        if not isinstance(loader, DataLoader) or loader.batch_size is None or isinstance(loader.dataset, IterableDataset):
+            warnings.warn("training.val_steps_per_epoch: the validation loader cannot be subset; using its first batches.")
+            return None
+        dataset = loader.dataset
+        n_samples = batches_per_process * loader.batch_size * self.accelerator.num_processes
+        if n_samples >= len(dataset):
+            return None
+        generator = torch.Generator().manual_seed(0)
+        indices = torch.randperm(len(dataset), generator=generator)[:n_samples].sort().values.tolist()
+        kwargs = {}
+        if loader.num_workers > 0:
+            kwargs = {"prefetch_factor": loader.prefetch_factor, "persistent_workers": loader.persistent_workers}
+        return DataLoader(
+            Subset(dataset, indices),
+            batch_size=loader.batch_size,
+            shuffle=False,
+            num_workers=loader.num_workers,
+            collate_fn=loader.collate_fn,
+            pin_memory=loader.pin_memory,
+            drop_last=loader.drop_last,
+            timeout=loader.timeout,
+            worker_init_fn=loader.worker_init_fn,
+            multiprocessing_context=loader.multiprocessing_context,
+            **kwargs,
+        )
+
+    # ------------------------------------------------------------------
+    # Checkpoints and resuming
+    # ------------------------------------------------------------------
+
+    def _unwrap(self, model: nn.Module) -> nn.Module:
+        """The plain model: without DDP / mixed-precision wrappers and without torch.compile's ``_orig_mod.`` prefix."""
+        return self.accelerator.unwrap_model(model, keep_torch_compile=False)
+
+    def _final_val(self, model: nn.Module, optimizer: torch.optim.Optimizer, val_loader) -> None:
+        best_path = self.log_dir / "checkpoints" / "best.pt"
+        self.accelerator.wait_for_everyone()
+        # the main process decides, so every process evaluates the same weights
+        load_best = broadcast_object_list([self.cfg.enable_checkpointing and best_path.exists()], from_process=0)[0]
+        if load_best:
+            state = torch.load(best_path, map_location="cpu", weights_only=False)
+            self._unwrap(model).load_state_dict(state["model"])
+            self.accelerator.print(f"Final validation with {best_path} (epoch {state['epoch']}).")
+        else:
+            self.accelerator.print("No best.pt found; final validation uses the last model state.")
+        self._val_epoch(model, optimizer, val_loader, epoch=self.cfg.epochs - 1, final=True)
+
+    def _checkpoint_state(self, model: nn.Module, optimizer: torch.optim.Optimizer, epoch: int) -> dict:
+        unwrapped_model = self._unwrap(model)
+        scaler = getattr(self.accelerator, "scaler", None)
+        state = {
+            "epoch": epoch,
+            "model": unwrapped_model.state_dict(),
+            "optimizer": optimizer.state_dict(),
+            "scheduler": self._scheduler.state_dict() if self._scheduler is not None else None,
+            "scaler": scaler.state_dict() if scaler is not None else None,
+            "best_metric": {"key": self._best_metric_key, "value": self._best_val_metric},
+        }
+        adaptation_plan = getattr(getattr(unwrapped_model, "encoder", None), "adaptation_plan", None)
+        if adaptation_plan is not None:
+            state["nnssl_adaptation_plan"] = adaptation_plan
+        return state
+
+    def _write_checkpoint(self, state: dict, name: str) -> None:
+        ckpt_dir = self.log_dir / "checkpoints"
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = ckpt_dir / f".{name}.tmp"
+        torch.save(state, tmp_path)
+        os.replace(tmp_path, ckpt_dir / name)  # never leave a truncated checkpoint behind
+
+    def _save_last_checkpoint(self, model: nn.Module, optimizer: torch.optim.Optimizer, epoch: int) -> None:
+        """Write last.pt (and epoch_XXXX.pt) with everything needed to resume; called on every process."""
+        rng_states = gather_object([_rng_state(self._train_loader)])
+        if not self.accelerator.is_main_process:
+            return
+        state = self._checkpoint_state(model, optimizer, epoch)
+        state["rng_states"] = rng_states
+        state["metrics_history"] = self._metrics_history
+        if self.cfg.keep_epoch_checkpoints:
+            self._write_checkpoint(state, f"epoch_{epoch:04d}.pt")
+        self._write_checkpoint(state, "last.pt")
 
     def _save_checkpoint(
         self,
@@ -654,31 +883,102 @@ class Trainer:
         epoch: int,
         is_best: bool = False,
     ):
-        ckpt_dir = self.log_dir / "checkpoints"
-        ckpt_dir.mkdir(parents=True, exist_ok=True)
-        unwrapped_model = self.accelerator.unwrap_model(model)
-        state = {
-            "epoch": epoch,
-            "model": unwrapped_model.state_dict(),
-            "optimizer": optimizer.state_dict(),
+        """Write best.pt (``is_best``) or last.pt; kept for callers of the old API (main process only, no RNG states)."""
+        state = self._checkpoint_state(model, optimizer, epoch)
+        if not is_best and self.cfg.keep_epoch_checkpoints:
+            self._write_checkpoint(state, f"epoch_{epoch:04d}.pt")
+        self._write_checkpoint(state, "best.pt" if is_best else "last.pt")
+
+    def _load_training_state(self, path: Path, model, optimizer, scheduler, train_loader) -> int:
+        """Restore a last.pt written by ``_save_last_checkpoint``; returns the epoch to continue with."""
+        state = torch.load(path, map_location="cpu", weights_only=False)
+        missing = [key for key in ("model", "optimizer", "epoch") if key not in state]
+        if missing:
+            raise ValueError(f"{path} cannot be resumed from: it has no {', '.join(missing)}.")
+        self._unwrap(model).load_state_dict(state["model"])
+        optimizer.load_state_dict(state["optimizer"])
+        if scheduler is not None:
+            if state.get("scheduler") is None:
+                raise ValueError(f"{path} has no scheduler state, but a scheduler is configured.")
+            scheduler.load_state_dict(state["scheduler"])
+        scaler = getattr(self.accelerator, "scaler", None)
+        if scaler is not None and state.get("scaler") is not None:
+            scaler.load_state_dict(state["scaler"])
+
+        best = state.get("best_metric") or {}
+        if best.get("key") == self._best_metric_key:
+            self._best_val_metric = best.get("value")
+        elif best.get("value") is not None:
+            self.accelerator.print(
+                f"Resuming with best_checkpoint_metric {self._best_metric_key} instead of {best.get('key')}: "
+                "best.pt is replaced at the next improvement."
+            )
+        epoch = int(state["epoch"])
+        history = state.get("metrics_history") or {}
+        self._metrics_history = {
+            split: [row for row in history.get(split, []) if int(row.get("epoch", -1)) <= epoch]
+            for split in ("train", "val")
         }
-        adaptation_plan = getattr(getattr(unwrapped_model, "encoder", None), "adaptation_plan", None)
-        if adaptation_plan is not None:
-            state["nnssl_adaptation_plan"] = adaptation_plan
-        if self.cfg.keep_epoch_checkpoints:
-            torch.save(state, ckpt_dir / f"epoch_{epoch:04d}.pt")
-        # Always keep a 'last.pt' pointer
-        torch.save(state, ckpt_dir / "last.pt")
-        if is_best:
-            torch.save(state, ckpt_dir / "best.pt")
+        if self.accelerator.is_main_process:
+            self.metrics_path.write_text(json.dumps(self._metrics_history, indent=2))
+
+        rng_states = state.get("rng_states") or []
+        if rng_states:
+            index = self.accelerator.process_index
+            if len(rng_states) != self.accelerator.num_processes:
+                self.accelerator.print(
+                    f"{path} was written by {len(rng_states)} processes, now {self.accelerator.num_processes}: "
+                    "random streams continue differently."
+                )
+                index = min(index, len(rng_states) - 1)
+            _set_rng_state(rng_states[index], train_loader)
+        self.accelerator.print(f"Resumed from {path} after epoch {epoch + 1}.")
+        return epoch + 1
 
 
 # ---------------------------------------------------------------------------
-# No-op progress wrapper for non-main processes
+# RNG state helpers
+# ---------------------------------------------------------------------------
+
+def _sampler_generator(loader) -> torch.Generator | None:
+    """The generator that Accelerate synchronizes across processes to shuffle a prepared loader, if any."""
+    return getattr(loader, "synchronized_generator", None)
+
+
+def _rng_state(loader=None) -> dict:
+    state = {
+        "python": random.getstate(),
+        "numpy": np.random.get_state(),
+        "torch": torch.get_rng_state(),
+        "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+    }
+    generator = _sampler_generator(loader)
+    if generator is not None:
+        state["sampler"] = generator.get_state()
+    return state
+
+
+def _set_rng_state(state: dict, loader=None) -> None:
+    random.setstate(state["python"])
+    np.random.set_state(state["numpy"])
+    torch.set_rng_state(state["torch"])
+    if state.get("cuda") is not None and torch.cuda.is_available() and len(state["cuda"]) == torch.cuda.device_count():
+        torch.cuda.set_rng_state_all(state["cuda"])
+    generator = _sampler_generator(loader)
+    if generator is not None and state.get("sampler") is not None:
+        generator.set_state(state["sampler"])
+
+
+def _batch_size(y) -> int:
+    return int(y.shape[0]) if torch.is_tensor(y) and y.ndim > 0 else 1
+
+
+# ---------------------------------------------------------------------------
+# Progress bars
 # ---------------------------------------------------------------------------
 
 def _wants_postfix(pbar) -> bool:
-    """Whether the progress bar would show a postfix set now (plain tqdm bars always do)."""
+    """Whether the progress bar would show a postfix set now (bars without throttling always do)."""
     wants = getattr(pbar, "wants_postfix", None)
     return True if wants is None else wants()
 
@@ -697,6 +997,29 @@ class _NoProgress:
 
     def set_postfix(self, **kwargs):
         pass
+
+
+class _TimedTqdm:
+    """Plain tqdm bar (e.g. stderr redirected to a log file) whose postfix is refreshed at most every few seconds."""
+
+    POSTFIX_INTERVAL_S = 5.0
+
+    def __init__(self, pbar):
+        self._pbar = pbar
+        self._last_postfix: float | None = None
+
+    def __iter__(self):
+        return iter(self._pbar)
+
+    def wants_postfix(self) -> bool:
+        now = time.monotonic()
+        if self._last_postfix is not None and now - self._last_postfix < self.POSTFIX_INTERVAL_S:
+            return False
+        self._last_postfix = now
+        return True
+
+    def set_postfix(self, **kwargs):
+        self._pbar.set_postfix(**kwargs)
 
 
 # ---------------------------------------------------------------------------
