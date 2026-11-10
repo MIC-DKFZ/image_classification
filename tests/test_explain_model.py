@@ -115,7 +115,11 @@ def test_blocks_and_mask_alignment():
     assert np.array_equal(mask_on_input(mask, image, image), mask)  # identity transform
     cropped = image[1:5, 2:6, 2:6]
     assert np.array_equal(mask_on_input(mask, image, cropped), mask[1:5, 2:6, 2:6])  # centre crop
-    assert mask_on_input(mask, image, cropped + 1.0) is None  # not a crop of this image: no mask
+    assert np.array_equal(mask_on_input(mask, image, 2.0 * cropped + 1.0), mask[1:5, 2:6, 2:6])  # normalised intensities
+    other = np.random.default_rng(1).normal(size=cropped.shape).astype(np.float32)
+    assert mask_on_input(mask, image, other) is None  # not a crop of this image: no mask
+    coarse = mask[::2, ::2, ::2]  # a mask on a coarser grid is resampled to the image grid
+    assert mask_on_input(coarse, image, image).shape == image.shape
 
 
 class _TokenEncoder(nn.Module):
@@ -252,7 +256,7 @@ def test_explain_end_to_end_run(tmp_path):
 def test_patch_size_detection():
     from glovita.explain.model_run import patch_size
 
-    assert patch_size(_vit()) == 4  # timm patch embedding: stride == kernel
+    assert patch_size(_vit()) == (4, 4)  # timm patch embedding: stride == kernel
     assert patch_size(_cnn()) is None  # first convolution is a 3x3, stride 1
 
 
@@ -346,14 +350,14 @@ def test_slice_input_relevance_conserves_the_instance_relevance():
     inputs = SliceInputs(encoder, "coronal", image_size=16, clip_below_air=True, feature_keys=["cls", "patch_mean"], hu_params={"c": (40.0, 100.0)})
     volume = np.random.default_rng(1).normal(size=(12, 5, 12)).astype(np.float32)  # z-scores; HU = 100 x + 40 > -1000
     coords = np.array([0, 2, 4])
-    inputs.prepare_case("c", volume)
+    inputs.prepare_case("c", volume[None])
     with torch.no_grad():
         stored = inputs.features(torch.from_numpy(np.stack([inputs.raw(None, c) for c in coords])))
     torch.manual_seed(3)
     head = BagPoolHead(input_dim=stored.shape[1], num_classes=2, pooling="mean").eval()
     target = target_vector(2, 1, "rest")
     explained = head.explain_instances(stored, target)
-    result = case_input_relevance(head, inputs, "c", volume, np.zeros((3, 3), int), coords, explained["lrp_scale"], stored, None,
+    result = case_input_relevance(head, inputs, "c", volume[None], np.zeros((3, 3), int), coords, explained["lrp_scale"], stored, None,
                                   np.arange(3), torch.device("cpu"), None, batch_size=2)
     assert np.allclose(result["assigned"], explained["lrp"].numpy(), atol=1e-4)  # bias-free encoder: exact
     assert result["cosines"].min() > 0.9999

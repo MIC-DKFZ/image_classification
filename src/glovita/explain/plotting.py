@@ -4,8 +4,9 @@ Relevance is shown as a density (relevance per voxel, spread uniformly over each
 map: red = evidence for the explained class, blue = evidence against it, transparent near zero.
 Unsigned scores (e.g. attention, `signed=False`) use a single-hue map and are labelled with their name.
 3D images get orthogonal planes through the strongest positive and negative evidence plus a profile
-along the stacking axis (slices) or the first axis (patches). Dense relevance maps of end-to-end models
-(`VolumeFigure`) use the same layout; 2D images get one overlay per row.
+along the stacking axis (slices) or the first axis (patches). Dense relevance maps (`VolumeFigure`: end-to-end
+models, MIL input relevance, and MIL instances on 2D or whole-slide images rasterised on a downsampled image)
+use the same layout in 3D and an overlay in 2D.
 """
 
 from __future__ import annotations
@@ -42,6 +43,7 @@ class VolumeFigure:
     signed: bool = True
     value_name: str = "relevance"
     smoothing: float = 0.0  # Gaussian sigma in voxels, display only
+    unit: str = "voxel"  # grid unit in labels ("pixel" for 2D images)
 
 
 @dataclass
@@ -62,6 +64,7 @@ class CaseFigure:
     first_axis_up: bool = True
     signed: bool = True  # False: a non-negative score (e.g. attention) without for/against meaning
     value_name: str = "relevance"  # what the values are, for titles and labels of unsigned scores
+    unit: str = "voxel"
 
 
 def _all_boxes(fig: CaseFigure) -> tuple[InstanceBoxes, np.ndarray]:
@@ -229,10 +232,11 @@ def _render(fig_data, shape, anchors, plane, image_at, profile, profile_axis, pa
 
 
 def _colorbar(fig, cax, vmax: float, fig_data) -> None:
+    unit = getattr(fig_data, "unit", "voxel")
     if fig_data.signed:
-        mappable, bar_label = plt.cm.ScalarMappable(Normalize(-vmax, vmax), "RdBu_r"), "relevance per voxel (+ for, - against)"
+        mappable, bar_label = plt.cm.ScalarMappable(Normalize(-vmax, vmax), "RdBu_r"), f"relevance per {unit} (+ for, - against)"
     else:
-        mappable, bar_label = plt.cm.ScalarMappable(Normalize(0, vmax), UNSIGNED_CMAP), f"{fig_data.value_name} per voxel"
+        mappable, bar_label = plt.cm.ScalarMappable(Normalize(0, vmax), UNSIGNED_CMAP), f"{fig_data.value_name} per {unit}"
     colorbar = fig.colorbar(mappable, cax=cax, label=bar_label)
     colorbar.formatter.set_powerlimits((-2, 3))
 
@@ -251,7 +255,7 @@ def _render_2d(fig_data: VolumeFigure, shown: np.ndarray, anchors, path: Path) -
     for mask, color, style in ((fig_data.target_mask, TARGET_COLOR, "solid"), (fig_data.context_mask, CONTEXT_COLOR, "dashed")):
         if mask is not None and mask.any():
             ax.contour(mask.astype(float), levels=[0.5], colors=color, linewidths=1.0, linestyles=style)
-    ax.set_title("; ".join(label for label, _ in anchors), fontsize=10, loc="left")
+    ax.set_title("\n".join(label for label, _ in anchors), fontsize=10, loc="left")
     ax.set_xticks([])
     ax.set_yticks([])
     _colorbar(fig, cax, vmax, fig_data)

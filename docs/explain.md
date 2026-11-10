@@ -7,9 +7,9 @@ classification runs. It reads each run's `config.json` and picks the matching pa
   [mil_run.py](../src/glovita/explain/mil_run.py)): which instances (patches, slices, ...)
   speak for or against a class, optionally split further into encoder tokens or carried
   through the encoder down to the pixels/voxels. See [MIL Runs](#mil-runs).
-- **End-to-end runs** on images (any encoder with a classification head;
-  [model_run.py](../src/glovita/explain/model_run.py)): which voxels or pixels speak for
-  or against a class. See [End-to-End Runs](#end-to-end-runs).
+- **End-to-end runs** on images (any encoder with a classification head, multi-class or
+  multilabel; [model_run.py](../src/glovita/explain/model_run.py)): which voxels or pixels
+  speak for or against a class. See [End-to-End Runs](#end-to-end-runs).
 
 Both paths explain the same score, can measure faithfulness, compare the explanations
 with segmentation masks when there are any, draw figures and write the same outputs.
@@ -17,18 +17,30 @@ Options that apply to one path only are marked "MIL:" or "End-to-end:" in
 `glovita_explain --help`. Nothing in the command is tied to a dataset: masks, case
 tables, images and token maps are used when they exist and skipped otherwise.
 
+Every run under `--exp_dir` is explained on its own. Runs that cannot be explained
+(regression, linear probes on precomputed instance features) are skipped with a message;
+a run that fails is reported with its traceback, the other runs continue, and the command
+exits with status 1 at the end. `summary.json` records `skipped` / `error` for such runs.
+
 ## Common Concepts
 
 **The explained score.** Every method explains one score per case, `target @ logits`.
 By default that is the logit of the explained class minus the mean of the other logits;
 for two classes it is `logit_1 - logit_0`, explained for class 1, and for more classes
-the predicted class is explained (`--target_class`, `--contrast`). Signed methods give
-positive values to evidence for the class and negative values to evidence against it.
+the predicted class is explained (`--target_class`, `--contrast`). Multilabel runs explain
+the logit of one label (`--target_class`, default: the most probable label; the contrast is
+always `none`); their `label` / `prediction` columns are that label's presence (p > 0.5).
+Signed methods give positive values to evidence for the class and negative values to
+evidence against it.
 
 **Faithfulness** (`--faithfulness`, off by default). Instances (MIL) or image blocks
-(end-to-end) are removed in the order of their relevance for the predicted class, most
+(end-to-end) are removed in the order of their relevance for the explained score, most
 relevant first (MoRF: the score should fall fast) and least relevant first (LeRF: it
-should stay). Per case and method the table holds the areas under both curves and
+should stay). Where the explained score is two-sided it is oriented towards the
+prediction: for two classes (contrast `rest`) and multilabel labels, a case predicted as
+the other class (label absent) is measured for that prediction, i.e. with the score and
+the signed relevances negated. A class chosen with `--target_class` in a multi-class task
+is measured for that class, whatever the prediction. Per case and method the table holds the areas under both curves and
 `srg = aupc_lerf - aupc_morf` (higher is more faithful), plus a random ordering as a
 baseline. It needs no labels, masks or images, and the printed summary averages `srg`
 over correctly classified cases. It is off by default because it costs
@@ -37,7 +49,8 @@ runtime of large end-to-end models. **Turn it on for final evaluations**: it is 
 check that tells which explanation method can be trusted for a model.
 
 **Region agreement (masks).** If `<root>/<masks_dir>/<case>` (default `masks/`) holds a
-label map on the image grid, the relevances are compared with a target region
+label map on the image grid, or on a coarser grid with the same extent (e.g. a slide mask
+at a lower resolution; it is scaled to the image), the relevances are compared with a target region
 (`--target_labels`, e.g. the lesion; default: every non-zero label, i.e. a binary
 mask) and an optional context region (`--context_labels`, e.g. the organ), for every
 case in which the region is not empty:
@@ -75,9 +88,21 @@ output_dir/
 └── summary.json                    all runs
 ```
 
+Case ids that contain folders (images in sub-folders, e.g. `cls0/img1`) are written as
+`cls0__img1`. `<run>/summary.json` also holds `checks`: whether the LRP rules cover the
+model (see [rule coverage](#rule-coverage)).
+
+**Image and mask formats** ([readers.py](../src/glovita/explain/readers.py), picked from the
+file suffixes or with `--image_format`): `blosc2` (`.b2nd`, channel first), `image`
+(`.png`, `.jpg`, ...; palette masks give their label indices), `nifti` (`.nii`, `.nii.gz`;
+returned in (z, y, x) order like SimpleITK and nnU-Net) and `slide` (whole-slide images and
+other TIFFs: `.svs`, `.ndpi`, `.scn`, `.bif`, `.mrxs`, `.tif`, ...; through OpenSlide or
+TiffSlide when installed, else tifffile for TIFF-based formats). Slides are only read at
+the pyramid level that a figure or mask needs, never fully at level 0.
+
 `--path_map OLD=NEW` rewrites path prefixes stored in run configs and data files, e.g.
 to run on a workstation that mounts the cluster share elsewhere:
-`--path_map /omics/groups/OE0441/E132-Projekte=/home/user/E132-Projekte`.
+`--path_map /cluster/share/project=/home/user/project`.
 `--case_ids` and `--max_cases` restrict the cases, e.g. to split a long run over several
 jobs (each with its own `--output_dir`).
 
@@ -104,6 +129,10 @@ Notes:
   norm) makes the head scale-invariant in the input features. `ig` is therefore
   computed on the projected instances. With a cosine classifier the zero baseline sits
   at a discontinuity, so IG does not sum exactly to the score.
+- Bag files are read like the training run read them: variable-size bags (`bag_ptr` or
+  `bag_lengths`) or fixed-size bags `(B, N, D)`, with the key names of the run's
+  `dataset_kwargs`. Runs whose head does not take bags, or whose file holds single
+  instances, are skipped.
 - New heads get `lrp` by implementing `explain_instances(features, target)` and
   `lrp_linearized(features)` (see [clam.py](../src/glovita/models/heads/mil/clam.py),
   [bag_pool.py](../src/glovita/models/heads/mil/bag_pool.py)); `single` and `ig` work
@@ -122,9 +151,10 @@ weaker than they are. This works when the instance feature is the mean of the en
 tokens, as for bags from `glovita_extract_bags` with nnFoundation encoders: PRIMUS gives
 8³-voxel tokens, ResEnc its last-stage feature map. The instances keep the patch size
 the encoder was trained on; the finer resolution comes from the tokens. The explained
-patches are re-encoded (one forward pass, no backward pass through the encoder), and
-the head is linearised as for `lrp`, so the split is exact up to the share of the
-head's biases (`token_assigned_fraction_median`, per instance in the `.npz`).
+patches are re-encoded from all image channels (one forward pass, no backward pass through
+the encoder, at `--precision`), and the head is linearised as for `lrp`, so the split is
+exact up to the share of the head's biases (`token_assigned_fraction_median`, per instance
+in the `.npz`).
 `token_feature_cosine_min` checks that the re-encoded features match the stored ones.
 Features from a CLS token (e.g. Curia slice bags) cannot be split this way.
 
@@ -132,8 +162,9 @@ Token positions are those of the encoder's output tokens. After many attention l
 token can also carry information from elsewhere in the patch, so token maps show where
 the encoder holds the evidence, which is usually but not necessarily where it saw it.
 
-Token relevance needs the images, the encoder checkpoint stored in the bag file
-(`checkpoint` attribute) and preferably a GPU (PRIMUS-X at 192³ on an RTX 3090: about
+Token relevance needs the images, an instance adapter for the bag file (see below; it
+loads the encoder once for token and input relevance), the encoder checkpoint stored in the
+bag file (`checkpoint` attribute) and preferably a GPU (PRIMUS-X at 192³ on an RTX 3090: about
 1.5 s per patch including the volume read, i.e. 1-3 minutes per case). By default only
 the figure cases get token maps (`--token_cases all` for every case).
 
@@ -148,11 +179,15 @@ path ([rules.py](../src/glovita/explain/rules.py)). Summing over the instances g
 relevance map of the case on the image grid, so CLS-token features (e.g. Curia slice
 bags), which cannot be split into tokens, get pixel-level explanations too.
 
-Adapters in [instance_input.py](../src/glovita/explain/instance_input.py) reproduce the
-feature extraction of the bag files:
+Instance adapters in [instance_input.py](../src/glovita/explain/instance_input.py)
+reproduce the feature extraction of the bag files. The adapter is chosen by the bag file's
+`extractor` attribute (written by the extractors; older files are recognised from their
+attributes); bags of other extractors get instance relevances, faithfulness, masks and
+figures, but no token or input relevance until an adapter is registered in
+`INSTANCE_ADAPTERS`. Input relevance is implemented for 3D images.
 
-- 3D patch bags of `glovita_extract_bags` (nnFoundation): the patch is cropped and padded
-  as in the extraction, the feature is the token mean.
+- 3D patch bags of `glovita_extract_bags` (nnFoundation): the patch is cropped from all
+  image channels and padded as in the extraction, the feature is the token mean.
 - 2D slice bags of `glovita_extract_slice_bags` (Curia): the slice is taken in the
   extraction's orientation and converted to HU (`zscore_mean`/`zscore_std` of
   `cases.csv`), then resized, clipped and z-scored per slice as in the extraction; the
@@ -165,6 +200,8 @@ image; the rest stays with the encoder's biases, CLS token and position embeddin
 third reaches the pixels for Curia-2), `input_outside_share` (relevance on padding outside
 the image) and the region metrics with the prefix `input_` on blocks of `--input_block`
 voxels (at most the instance extent per axis, i.e. 1 × 8 × 8 for slices by default).
+Before the first case, the rules are checked on the adapter's encoder with its constants
+zeroed (`checks.input_rule_ratio` in `summary.json`, 1 if conservative; printed).
 `relevance/<case>.npz` holds the block sums (`input_relevance`, `input_block`) and the
 relevance per instance that reached the image (`input_assigned`); `figures/<case>_input.png`
 draws the block sums on the image. The cases are those of `--token_cases`. Cost: about
@@ -173,21 +210,36 @@ PRIMUS-X patches one LRP pass of about 5 s per patch.
 
 ### Instance Geometry
 
-Instances are axis-aligned boxes in their case's image grid. The bag HDF5 file
-describes them in its attributes:
+Instances are axis-aligned boxes in their case's image grid (full resolution; level 0 of
+a slide pyramid). The bag HDF5 file describes them in its attributes:
 
 - `instance_size`: one entry per image axis, `-1` = the full extent of that axis
-  (a 3D patch: `[192, 192, 192]`, an axial slice: `[1, -1, -1]`)
-- `image_axes`: axis names, e.g. `zyx`
+  (a 3D patch: `[192, 192, 192]`, an axial slice: `[1, -1, -1]`, a slide tile of 256
+  pixels at 20x read from a 40x slide: `[512, 512]`)
+- `image_axes`: axis names, e.g. `zyx`, `yx`
+- `coords_axes` (optional): the axis order of `coords` if it differs, e.g. `xy` for
+  whole-slide tools that store (x, y) tile corners
 - `images_dir`: image folder inside `data_root_dir`
 - `data_root_dir`: root of the images and masks
+- `extractor`: the extractor that wrote the file (selects the instance adapter)
 
-`coords` holds the box starts `(N, ndim)`, or `(N,)` indices along the single axis
-whose size is not `-1`. `glovita_extract_bags` and `glovita_extract_slice_bags` write
-these attributes; older files are recognised from `patch_size` and `plane`. Images
-and masks are read by [readers.py](../src/glovita/explain/readers.py) (`blosc2` so
-far); another format needs one small reader class there. MIL figures are drawn for 3D
-images.
+`coords` holds the box starts `(N, ndim)` (fixed-size bags: `(B, N, ndim)`), or `(N,)`
+indices along the single axis whose size is not `-1`. `glovita_extract_bags` and
+`glovita_extract_slice_bags` write these attributes; older files are recognised from
+`patch_size` and `plane`. MIL figures are drawn for 3D images (orthogonal planes) and 2D
+images (an overlay of the instance relevance on the image, downsampled to at most
+2048 × 2048 pixels).
+
+### Whole-Slide Images
+
+Bags of slide tiles (e.g. converted from CLAM or TRIDENT feature files) need
+`instance_size` in level-0 pixels, `image_axes = "yx"`, `coords_axes = "xy"` for (x, y)
+tile corners, and the slides in `<data_root_dir>/<images_dir>/<case><suffix>`. Masks
+(e.g. tissue or tumour annotations rasterised as `.png` at a lower resolution, or a
+pyramidal `.tif`) are scaled to the slide; without the slide, a mask is taken to be on
+the level-0 grid. Figures draw the tile relevances on a pyramid level of at most
+2048 × 2048 pixels. Token and input relevance need an instance adapter for the tile
+encoder (none is registered yet).
 
 `relevance/<case>.npz` holds the relevance of every method per instance, the boxes and,
 with tokens, `token_relevance`, `token_instances` and `token_size` (input relevance: see
@@ -230,33 +282,51 @@ or mean/std-normalised images.
 
 **Conservative LRP.** Gradient × input of a network whose non-linear parts are held
 constant in the backward pass (Ali et al., ICML 2022, the rules AttnLRP builds on):
-attention weights (AH-rule), the denominators of LayerNorm, RMSNorm, GroupNorm and
-InstanceNorm (LN-rule), the gain of GELU/SiLU (identity rule; torch and Hugging Face
-activation classes), and gated products such as SwiGLU (timm, Hugging Face DINOv2) split
-their relevance half and half. ReLU-type activations, linear, convolution
-and pooling layers need no rule. The forward pass is unchanged (`lrp_logit_deviation`
+attention weights (AH-rule), the denominators of LayerNorm (also channels-first variants
+such as ConvNeXt's `LayerNorm2d`), RMSNorm, GroupNorm and InstanceNorm (LN-rule), the gain
+of element-wise activations such as GELU, SiLU, Mish, Hardswish, ELU, Softplus and Tanh
+(identity rule; torch, timm and Hugging Face classes), sigmoid-type gates such as
+squeeze-and-excitation (held constant like attention weights), and gated products such
+as SwiGLU (timm, Hugging Face DINOv2) split their relevance half and half. ReLU-type
+activations, linear, convolution and pooling layers need no rule. The forward pass is unchanged (`lrp_logit_deviation`
 checks it). The input relevances add up to the score minus the share absorbed by biases
 and other constants such as absolute position embeddings; `lrp_input_fraction` is the
 part that reaches the input (about 0.55 for the fine-tuned PRIMUS-X). Attention must go
 through `F.scaled_dot_product_attention`, as in timm, nnFoundation PRIMUS and Hugging Face
-models with the `sdpa` attention backend; other attention implementations are not covered
-by the AH-rule.
+models (which are switched to the `sdpa` backend); other attention implementations are not
+covered by the AH-rule.
+
+<a id="rule-coverage"></a>**Rule coverage.** Rules never change the prediction: each patched module is compared
+once with its own forward, and a module whose rule does not reproduce it keeps its own
+forward. Before the first case the rules are checked on the model with its biases,
+BatchNorm means and position/class tokens zeroed: then LRP must sum to the score.
+`summary.json` holds `checks.lrp_rule_ratio` (1 if every non-linearity is covered) and
+`checks.lrp_rules_conservative`; if the check fails, the modules without a rule, the
+modules whose rule did not fit, and attention modules that bypass
+`F.scaled_dot_product_attention` are printed. Checked to be exact: ResNet, RegNetY, ViT,
+Swin, ConvNeXt (timm and torchvision), EfficientNet and MobileNetV3 (timm and
+torchvision), Eva/PRIMUS, DINOv2 and ResEnc. Functional non-linearities (`torch.tanh(x)`
+inside a forward) cannot be patched and show up as a failed check.
 
 At the input layer gradient × input favours very bright and very dark voxels (air,
 contrast agent, bone edges), so voxel maps show intensity edges. Sums over a patch do
 not depend on that, which is why figures, faithfulness and mask metrics work on blocks.
 
-**Blocks.** `--faithfulness_block` sets the block edge length. By default it is the
-encoder's token size (from `tokens`) or its patch-embedding size (the first convolution
-with stride = kernel > 1, as in ViTs), else 16 (CNNs). Faithfulness removes blocks,
+**Blocks.** `--faithfulness_block` sets the block edge length (all axes). By default it
+is the encoder's token size (from `tokens`) or its patch-embedding size (the first
+convolution with stride = kernel > 1, as in ViTs), per axis (e.g. 2 × 16 × 16 for
+tubelets), else 16 (CNNs). Faithfulness removes blocks,
 the mask metrics count blocks (`chance` = share of blocks touching the region, plus
 `<method>_<region>_voxel_share` and `_voxel_chance` at voxel level), and figures show
 `lrp`/`ig` summed per block (`--figure_resolution voxels` for voxel maps, smoothed for
 display by `--figure_smoothing`).
 
-**Masks** are used when the model input is the raw image or its centre crop/pad, which
-is checked on the image of every case; transforms that resize or resample skip the
-mask metrics.
+**Masks** are used when the model input is the raw image or its centre crop/pad, up to
+an affine intensity transform (z-scoring, mean/std normalisation, scaling to [0, 1]),
+which is checked on the first image channel of every case; transforms that resize or
+resample skip the mask metrics. The images are found through the dataset's image folder
+(`img_dir` or `images_root`), e.g. `.b2nd` volumes or `.png` files, and the masks under
+`<root>/<masks_dir>` with the same relative path.
 
 **Precision and memory.** `--precision auto` (default) runs bf16 on GPUs with native
 bf16 (Ampere and newer) and fp16 on older ones, where the memory-efficient attention
@@ -293,9 +363,12 @@ glovita_explain \
   [rules.py](../src/glovita/explain/rules.py) and a test in
   [test_explain_model.py](../tests/test_explain_model.py) that checks the forward pass
   is unchanged and that relevance is conserved once biases are zeroed.
-- **Input relevance for another bag extractor**: an adapter class in
+- **Input / token relevance for another bag extractor**: an adapter class in
   [instance_input.py](../src/glovita/explain/instance_input.py) that crops an instance
-  from the image, reproduces the feature extraction and places the relevance back.
+  from the image, reproduces the feature extraction and places the relevance back
+  (plus `token_grids` if its features are token means), registered under the
+  extractor's name in `INSTANCE_ADAPTERS`; the extractor writes that name as the bag
+  file's `extractor` attribute.
 - **Token maps for another encoder**: give the encoder a `forward_token_grid(x)`
   returning `(B, D, *grid)` whose mean over the grid is its pooled feature.
 - **Another image or mask format**: a reader class in

@@ -116,6 +116,7 @@ def extract(config: ExtractSliceBagsConfig) -> None:
     instance_size = [-1, -1, -1]  # instance geometry for glovita_explain: one voxel thick along the plane axis
     instance_size[{"axial": 0, "coronal": 1, "sagittal": 2}[config.plane]] = 1
     meta = {
+        "extractor": "glovita_extract_slice_bags",  # selects the instance adapter of glovita_explain (token / input relevance)
         "encoder": config.encoder.type,
         "plane": config.plane,
         "instance_size": instance_size,

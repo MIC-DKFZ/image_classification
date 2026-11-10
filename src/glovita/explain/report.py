@@ -11,6 +11,15 @@ import numpy as np
 from glovita.explain.metrics import summarize
 
 
+class SkipRun(Exception):
+    """A run that glovita_explain cannot explain (e.g. a linear probe on precomputed instance features)."""
+
+
+def file_name(case_id: str) -> str:
+    """Case id as a file name (case ids of nested image folders contain '/')."""
+    return str(case_id).replace("/", "__").replace("\\", "__")
+
+
 def path_mapper(pairs: list[str]):
     """Prefix replacements OLD=NEW for paths stored in run configs and data files (e.g. cluster -> local mount)."""
     mapping = [tuple(p.split("=", 1)) for p in pairs]
@@ -65,6 +74,9 @@ def summaries(rows: list[dict], group_by: list[str]) -> dict:
 
 
 def write_run_outputs(out_dir: Path, rows: list[dict], summary: dict) -> None:
+    if not rows:
+        (out_dir / "summary.json").write_text(json.dumps(summary, indent=1))
+        return
     columns = list(dict.fromkeys(k for r in rows for k in r))
     with (out_dir / "per_case.csv").open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=columns)

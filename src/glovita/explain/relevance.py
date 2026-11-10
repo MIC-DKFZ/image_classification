@@ -14,8 +14,9 @@ instances that lower it (evidence against it).
     attention  attention weights of the explained branch: unsigned and not class-specific (reference only).
     instance   CLAM instance classifier of the explained class (logit difference).
 
-Faithfulness is measured label-free by instance dropping, for the predicted class as in the benchmarks
-above: instances are removed in order of relevance, most relevant first (MoRF, the score should fall
+Faithfulness is measured label-free by instance dropping, for the explained score oriented towards the
+prediction (see `faithfulness_sign`; for two classes that is the predicted class, as in the benchmarks
+above): instances are removed in order of relevance, most relevant first (MoRF, the score should fall
 fast) or least relevant first (LeRF, it should stay); SRG = AUPC(LeRF) - AUPC(MoRF), higher is better.
 """
 
@@ -35,6 +36,19 @@ def target_vector(num_classes: int, target_class: int, contrast: str = "rest") -
     if contrast == "rest" and num_classes > 1:
         target[torch.arange(num_classes) != target_class] = -1.0 / (num_classes - 1)
     return target
+
+
+def faithfulness_sign(num_classes: int, contrast: str, prediction: int, target_class: int, multilabel: bool = False) -> float:
+    """Orientation of faithfulness measurements: -1 where the explained score is two-sided and the prediction is its other side.
+
+    Faithfulness is measured for the explained score. Where that score is a two-sided contrast, it is oriented
+    towards the prediction: two classes with contrast "rest" (score = logit_1 - logit_0, predicted class 0) and a
+    multilabel label (score = its logit, predicted absent). Otherwise (e.g. an explicitly chosen class of a
+    multi-class task that is not the predicted one) the explained score itself is measured.
+    """
+    if multilabel:
+        return -1.0 if prediction == 0 else 1.0
+    return -1.0 if num_classes == 2 and contrast == "rest" and prediction != target_class else 1.0
 
 
 def bag_scores(head: torch.nn.Module, features: torch.Tensor, target: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:

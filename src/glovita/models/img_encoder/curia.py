@@ -49,6 +49,7 @@ def preprocess_curia_slices(
     size: int = 512,
     clip_below_air: bool = True,
     eps: float = 1e-6,
+    hold_std: bool = False,
 ) -> torch.Tensor:
     """Batched GPU version of the CuriaImageProcessor for 2D slices.
 
@@ -57,6 +58,7 @@ def preprocess_curia_slices(
     (size, size), optional clip at -1000 HU, per-slice z-score. Returns (B, 1, size, size).
     The HF processor scales int16 inputs to [-1, 1] before its clip, which makes the clip a no-op
     there; here it is applied in HU, as in the pretraining pipeline its docstring describes.
+    `hold_std` detaches the z-score denominator (LN-rule of LRP, used by glovita.explain); the values are unchanged.
     """
     x = slices.float().unsqueeze(1)
     if x.shape[-2:] != (size, size):
@@ -65,5 +67,7 @@ def preprocess_curia_slices(
         x = x.clamp_min(-1000.0)
     mean = x.mean(dim=(1, 2, 3), keepdim=True)
     std = x.std(dim=(1, 2, 3), keepdim=True)
+    if hold_std:
+        std = std.detach()
     # constant slices are only centred, as in the processor
     return torch.where(std < eps, x - mean, (x - mean) / std.clamp_min(eps))

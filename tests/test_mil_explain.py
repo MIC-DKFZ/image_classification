@@ -10,7 +10,8 @@ from glovita.configs.model import BagPoolHeadConfig, ClamHeadConfig
 from glovita.explain.geometry import BagGeometry, InstanceBoxes
 from glovita.explain.metrics import auroc, region_metrics
 from glovita.explain.relevance import bag_scores, explain_bag, faithfulness, target_vector, token_relevance
-from glovita.explain.tokens import VolumePatchTokens, crop_padded, token_box_starts
+from glovita.explain.instance_input import PatchInputs
+from glovita.explain.tokens import crop_padded, token_box_starts
 from glovita.models.factory import build_head
 
 
@@ -192,22 +193,22 @@ def test_crop_padded():
     assert (crop[0] == -5).all() and np.array_equal(crop[1:], volume[:, 1:3, :])
 
 
-class _IntensityTokens(VolumePatchTokens):
+class _IntensityEncoder(torch.nn.Module):
     """Tokens that are the mean intensity of their 4^3 voxels, to check where token boxes are placed."""
 
-    def __init__(self):
-        self.patch_size, self.device, self.batch_size, self.autocast_dtype = (8, 12, 16), torch.device("cpu"), 2, None
-        self.encoder = type("E", (), {"forward_token_grid": staticmethod(lambda x: torch.nn.functional.avg_pool3d(x, 4))})()
+    def forward_token_grid(self, x):
+        return torch.nn.functional.avg_pool3d(x, 4)
 
 
 def test_token_boxes_cover_the_voxels_their_tokens_encode():
-    tokens = _IntensityTokens()
+    tokens = PatchInputs(_IntensityEncoder(), (8, 12, 16))
     volume = np.zeros((20, 30, 40), dtype=np.float32)
     for bright in [(3, 5, 7), (9, 12, 21), (2, 1, 30)]:
         volume[:] = 0
         volume[bright] = 1.0
+        tokens.prepare_case("c", volume[None])
         for start in [(0, 0, 0), (1, 2, 6), (-2, -3, 18)]:  # incl. a padded patch
-            grid = tokens(volume, np.array([start]))[0]  # (1, gz, gy, gx)
+            grid = tokens.token_grids(np.array([start]))[0]  # (1, gz, gy, gx)
             starts = token_box_starts(start, tuple(grid.shape[1:]), tokens.token_size(tuple(grid.shape[1:])))
             hit = int(grid[0].flatten().argmax())
             inside = all(s <= b < s + 4 for s, b in zip(starts[hit], bright))
@@ -260,10 +261,8 @@ class _TokenEncoder(torch.nn.Module):
         return torch.tanh(pooled * self.weight.view(1, -1, 1, 1, 1) + self.bias.view(1, -1, 1, 1, 1))
 
 
-class _StandInTokens(VolumePatchTokens):
-    def __init__(self):
-        self.patch_size, self.device, self.batch_size, self.autocast_dtype = (8, 8, 8), torch.device("cpu"), 2, None
-        self.encoder = _TokenEncoder()
+def _stand_in_inputs():
+    return PatchInputs(_FeatureEncoder(), (8, 8, 8))
 
 
 def _write_dataset(root, case_ids):
@@ -272,7 +271,7 @@ def _write_dataset(root, case_ids):
     (root / "images").mkdir(parents=True)
     (root / "masks").mkdir()
     rng = np.random.default_rng(0)
-    encoder = _StandInTokens()
+    encoder = _stand_in_inputs()
     features, coords, ptr = [], [], [0]
     starts = np.array(np.meshgrid(*[[0, 8, 16]] * 3, indexing="ij")).reshape(3, -1).T
     for i, case in enumerate(case_ids):
@@ -284,7 +283,8 @@ def _write_dataset(root, case_ids):
             mask[10:14, 10:14, 10:14] = 1  # lesion
         Blosc2IO.save(volume[None], str(root / "images" / f"{case}.b2nd"))
         Blosc2IO.save(mask[None], str(root / "masks" / f"{case}.b2nd"))
-        grids = encoder(volume, starts)
+        encoder.prepare_case(case, volume[None])
+        grids = encoder.token_grids(starts)
         features.append(grids.flatten(2).mean(dim=2).numpy())
         coords.append(starts)
         ptr.append(ptr[-1] + len(starts))
@@ -327,7 +327,9 @@ def test_explain_mil_end_to_end(tmp_path, monkeypatch):
     case_ids = [f"case{i}" for i in range(4)]
     bags = _write_dataset(tmp_path / "data", case_ids)
     _write_run(tmp_path / "runs" / "0", bags)
-    monkeypatch.setattr(VolumePatchTokens, "from_attrs", classmethod(lambda cls, *args, **kwargs: _StandInTokens()))
+    import glovita.explain.instance_input as instance_input
+
+    monkeypatch.setattr(instance_input, "build_instance_inputs", lambda *args, **kwargs: _stand_in_inputs())
 
     config = ExplainConfig(
         exp_dir=tmp_path / "runs",
@@ -389,10 +391,12 @@ class _FeatureEncoder(torch.nn.Module):
         self.register_buffer("weight", tokens.weight)
         self.register_buffer("bias", tokens.bias)
 
-    def forward_features(self, x):
+    def forward_token_grid(self, x):
         pooled = torch.nn.functional.avg_pool3d(x, 4)
-        grid = torch.tanh(pooled * self.weight.view(1, -1, 1, 1, 1) + self.bias.view(1, -1, 1, 1, 1))
-        return grid.flatten(2).mean(dim=2)
+        return torch.tanh(pooled * self.weight.view(1, -1, 1, 1, 1) + self.bias.view(1, -1, 1, 1, 1))
+
+    def forward_features(self, x):
+        return self.forward_token_grid(x).flatten(2).mean(dim=2)
 
 
 def test_explain_mil_input_relevance(tmp_path, monkeypatch):
@@ -402,7 +406,7 @@ def test_explain_mil_input_relevance(tmp_path, monkeypatch):
     case_ids = [f"case{i}" for i in range(4)]
     bags = _write_dataset(tmp_path / "data", case_ids)
     _write_run(tmp_path / "runs" / "0", bags)
-    monkeypatch.setattr(instance_input, "build_instance_inputs", lambda *args, **kwargs: instance_input.PatchInputs(_FeatureEncoder(), (8, 8, 8)))
+    monkeypatch.setattr(instance_input, "build_instance_inputs", lambda *args, **kwargs: _stand_in_inputs())
     main(ExplainConfig(
         exp_dir=tmp_path / "runs", output_dir=tmp_path / "out", path_map=[f"/cluster/root={tmp_path / 'data'}"], device="cpu",
         target_labels=[1], context_labels=[2], num_figures=2, input_relevance=True, input_block=4, methods=["lrp"],

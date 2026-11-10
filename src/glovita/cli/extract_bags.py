@@ -144,6 +144,7 @@ def extract(config: ExtractBagsConfig) -> None:
         num_workers=config.num_workers,
     )
     meta = {
+        "extractor": "glovita_extract_bags",  # selects the instance adapter of glovita_explain (token / input relevance)
         "patch_size": list(patch_size),
         "instance_size": list(patch_size),  # instance geometry for glovita_explain (coords are box starts)
         "image_axes": "zyx",

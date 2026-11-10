@@ -5,10 +5,13 @@ The kind of run is detected from its config.json:
 - MIL runs on bags of precomputed features (heads `clam`, `bag_pool`) get signed instance relevances
   (xMIL-LRP and others), instance-dropping faithfulness, mask agreement, figures and optional token maps
   (glovita.explain.mil_run).
-- End-to-end runs on images (any encoder + classification head) get signed voxel/pixel relevances
-  (conservative LRP through the whole network), an exact split over the encoder's output tokens where
-  the features are their mean, optional integrated gradients and occlusion, region-perturbation
-  faithfulness, mask agreement and figures (glovita.explain.model_run).
+- End-to-end runs on images (any encoder + classification head; multi-class or multilabel) get signed
+  voxel/pixel relevances (conservative LRP through the whole network), an exact split over the encoder's
+  output tokens where the features are their mean, optional integrated gradients and occlusion,
+  region-perturbation faithfulness, mask agreement and figures (glovita.explain.model_run).
+
+Runs that cannot be explained (regression, linear probes on instance features) are skipped; a run that
+fails is reported and the others continue (the command then exits with status 1).
 
 Both write the same layout:
 
@@ -22,13 +25,15 @@ Both write the same layout:
 from __future__ import annotations
 
 import json
+import sys
+import traceback
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, Field
 
 from glovita.configs.cli import parse_cli
-from glovita.explain.report import path_mapper
+from glovita.explain.report import SkipRun, path_mapper
 
 Method = Literal["lrp", "single", "ig", "attention", "instance", "tokens", "occlusion"]
 
@@ -57,16 +62,22 @@ class ExplainConfig(BaseModel):
         ),
     )
     target_class: int | None = Field(
-        default=None, description="Class to explain. None: class 1 for binary tasks (evidence for/against it), else the predicted class."
+        default=None,
+        description=(
+            "Class (multilabel: label) to explain. None: class 1 for binary tasks (evidence for/against it), the predicted class "
+            "for multi-class tasks, the most probable label for multilabel tasks."
+        ),
     )
     contrast: Literal["rest", "none"] = Field(
-        default="rest", description="Explain the class logit minus the mean of the other logits (rest) or the class logit alone (none)."
+        default="rest",
+        description="Explain the class logit minus the mean of the other logits (rest) or the class logit alone (none; always for multilabel).",
     )
     ig_steps: int | None = Field(default=None, ge=1, description="Integration steps of integrated gradients. None: 64 (MIL), 32 (end-to-end).")
     faithfulness: bool = Field(
         default=False,
         description=(
-            "Measure faithfulness for the predicted class by removing instances or image blocks (MoRF/LeRF, SRG). "
+            "Measure faithfulness by removing instances or image blocks (MoRF/LeRF, SRG): of the explained score, oriented towards "
+            "the prediction where that score is two-sided (two classes with contrast rest, multilabel). "
             "Off by default because it is slow for end-to-end models; turn it on for final evaluations."
         ),
     )
@@ -74,9 +85,15 @@ class ExplainConfig(BaseModel):
 
     data_root_dir: Path | None = Field(default=None, description="Root with the images and masks. None: the one stored in the bag file or run config.")
     images_dir: str | None = Field(default=None, description="MIL: image folder inside the root. None: the bag file's images_dir, else 'images'.")
-    image_format: Literal["auto", "blosc2"] = Field(default="auto", description="Image and mask file format (see glovita.explain.readers).")
+    image_format: Literal["auto", "blosc2", "image", "nifti", "slide"] = Field(
+        default="auto",
+        description="Image and mask file format (glovita.explain.readers): blosc2, image (png/jpg), nifti, slide (WSI, TIFF). auto: from the file suffixes.",
+    )
     use_images: bool = Field(default=True, description="Draw the relevance on the case images (if found).")
-    masks_dir: str = Field(default="masks", description="Mask folder inside the root (label maps on the image grid). Missing masks are fine.")
+    masks_dir: str = Field(
+        default="masks",
+        description="Mask folder inside the root (label maps on the image grid or a coarser one, e.g. a slide thumbnail). Missing masks are fine.",
+    )
     use_masks: bool = Field(default=True, description="Compare the relevances with the masks (if found).")
     target_labels: list[int] | None = Field(
         default=None, description="Mask labels of the target region (e.g. the lesion). None: every non-zero label (binary masks)."
@@ -103,8 +120,8 @@ class ExplainConfig(BaseModel):
     input_relevance: bool = Field(
         default=False,
         description=(
-            "MIL: carry each instance's LRP relevance through the bag's encoder onto the image (conservative LRP; "
-            "patch bags of glovita_extract_bags, slice bags of glovita_extract_slice_bags; needs the images and preferably a GPU)."
+            "MIL: carry each instance's LRP relevance through the bag's encoder onto the image (conservative LRP; 3D images, "
+            "bags of an extractor with an instance adapter: glovita_extract_bags, glovita_extract_slice_bags; needs the images and preferably a GPU)."
         ),
     )
     input_block: int = Field(
@@ -126,8 +143,8 @@ class ExplainConfig(BaseModel):
         default=None,
         ge=1,
         description=(
-            "End-to-end: edge length of the blocks used for faithfulness, mask metrics and block figures. "
-            "None: the encoder's token size or patch-embedding size, else 16."
+            "End-to-end: edge length of the blocks used for faithfulness, mask metrics and block figures (all axes). "
+            "None: the encoder's token size or patch-embedding size per axis, else 16."
         ),
     )
     baseline: float = Field(
@@ -154,16 +171,29 @@ def main(config: ExplainConfig | None = None) -> None:
     if config is None:
         config = parse_cli(ExplainConfig)
     map_path = path_mapper(config.path_map)
-    summaries = {}
+    summaries, failed = {}, []
     for ckpt_path in _collect_checkpoints(config.exp_dir, config.fold, config.checkpoint):
-        run_config = _load_run_config(ckpt_path)
-        if run_config.data.dataset == "precomputed_features":
-            from glovita.explain.mil_run import explain_run
-        else:
-            from glovita.explain.model_run import explain_run
-        summaries[str(ckpt_path.parent.parent)] = explain_run(ckpt_path, config, map_path)
+        run = str(ckpt_path.parent.parent)
+        try:
+            run_config = _load_run_config(ckpt_path)
+            if run_config.data.dataset == "precomputed_features":
+                from glovita.explain.mil_run import explain_run
+            else:
+                from glovita.explain.model_run import explain_run
+            summaries[run] = explain_run(ckpt_path, config, map_path)
+        except SkipRun as reason:
+            print(f"\n{run}: skipped ({reason})")
+            summaries[run] = {"skipped": str(reason)}
+        except Exception as error:  # one broken run must not stop the others
+            traceback.print_exc()
+            print(f"\n{run}: failed ({type(error).__name__}: {error})")
+            summaries[run] = {"error": f"{type(error).__name__}: {error}"}
+            failed.append(run)
     config.output_dir.mkdir(parents=True, exist_ok=True)
-    (config.output_dir / "summary.json").write_text(json.dumps(summaries, indent=1))
+    (config.output_dir / "summary.json").write_text(json.dumps(summaries, indent=1, default=str))
+    if failed:
+        print(f"\n{len(failed)} run(s) failed: {', '.join(failed)}")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

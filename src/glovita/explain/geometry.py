@@ -5,8 +5,11 @@ a 3D patch is a box of the patch size, a slice is a box that is one voxel thick 
 axis and spans the full extent of the other axes, a 2D tile is a box of the tile size. The geometry
 is read from the attributes of the bag HDF5 file:
 
-    instance_size   list, one entry per image axis; -1 means the full extent of that axis
-    image_axes      axis names of the image grid (e.g. "zyx"), only used for labels
+    instance_size   list, one entry per image axis; -1 means the full extent of that axis. In units of the
+                    full-resolution image grid (level 0 of a slide pyramid).
+    image_axes      axis names of the image grid (e.g. "zyx", "yx"), used for labels and `coords_axes`
+    coords_axes     optional: axis order of `coords` if it differs from `image_axes` (e.g. "xy" for
+                    whole-slide tools that store (x, y) = (column, row))
 
 `coords` holds the box starts (N, ndim), or (N,) indices along the single axis whose size is not -1.
 Files written before these attributes existed are recognised from `patch_size` (3D patches) and
@@ -40,6 +43,7 @@ class BagGeometry:
 
     instance_size: tuple[int, ...]
     image_axes: str
+    coords_axes: str | None = None
 
     @property
     def ndim(self) -> int:
@@ -58,7 +62,11 @@ class BagGeometry:
         if size is not None:
             size = tuple(int(s) for s in size)
             default_axes = "zyx"[-len(size):] if len(size) <= 3 else "".join(f"a{i}" for i in range(len(size)))
-            return cls(size, bag_attr(attrs, "image_axes") or default_axes)
+            image_axes = bag_attr(attrs, "image_axes") or default_axes
+            coords_axes = bag_attr(attrs, "coords_axes")
+            if coords_axes is not None and sorted(coords_axes) != sorted(image_axes):
+                raise ValueError(f"coords_axes {coords_axes!r} must be a permutation of image_axes {image_axes!r}.")
+            return cls(size, image_axes, coords_axes if coords_axes != image_axes else None)
         plane = bag_attr(attrs, "plane")
         if plane is not None:  # glovita_extract_slice_bags (LPS volumes)
             size = [-1, -1, -1]
@@ -81,6 +89,8 @@ class BagGeometry:
             start[:, axis] = coords
         else:
             start = coords.astype(np.int64)
+            if self.coords_axes is not None:
+                start = start[:, [self.coords_axes.index(a) for a in self.image_axes]]
         size = np.tile(np.array(self.instance_size, dtype=np.int64), (n, 1))
         full = size == -1
         if full.any():
@@ -112,6 +122,29 @@ class InstanceBoxes:
     def centers(self, shape: tuple[int, ...]) -> np.ndarray:
         lo, hi = self.clipped(shape)
         return np.maximum(lo + hi - 1, 0) // 2
+
+    def scaled(self, scale) -> InstanceBoxes:
+        """The boxes on a grid with `scale` voxels per image voxel and axis (e.g. a downsampled mask); at least 1 voxel wide."""
+        scale = np.asarray(scale, dtype=np.float64)
+        if np.all(scale == 1):
+            return self
+        start = np.floor(self.start * scale).astype(np.int64)
+        stop = np.ceil((self.start + self.size) * scale).astype(np.int64)
+        return InstanceBoxes(start, np.maximum(stop - start, 1))
+
+    def density(self, values: np.ndarray, shape: tuple[int, ...]) -> np.ndarray:
+        """Value per voxel on a grid of `shape`, each box's value spread uniformly over its clipped extent, summed."""
+        lo, hi = self.clipped(shape)
+        volume = np.prod(hi - lo, axis=1)
+        hit = volume > 0
+        density = np.asarray(values, dtype=np.float64)[hit] / volume[hit]
+        diff = np.zeros([s + 1 for s in shape])
+        for corner in itertools.product((0, 1), repeat=len(shape)):
+            index = tuple(np.where(c, hi[hit, a], lo[hit, a]) for a, c in enumerate(corner))
+            np.add.at(diff, index, (-1) ** sum(corner) * density)
+        for axis in range(len(shape)):
+            diff = diff.cumsum(axis=axis)
+        return diff[tuple(slice(0, s) for s in shape)]
 
     def extent(self) -> tuple[int, ...]:
         """Smallest image shape that holds all boxes (used when the image is not available)."""
