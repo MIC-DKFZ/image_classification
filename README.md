@@ -55,6 +55,7 @@ The files new users will touch most often are:
 - `glovita_extract_features`: installed feature extraction command
 - `glovita_extract_bags`, `glovita_extract_slice_bags`: installed MIL bag extraction commands (3D patches, 2D slices)
 - `glovita_explain`: installed explanation command for trained runs (MIL and end-to-end; see [docs/explain.md](docs/explain.md))
+- `glovita_preprocess`: runs a dataset preprocessing script by name, e.g. `glovita_preprocess panorama preprocess ...` (see [docs/preprocessing_3d.md](docs/preprocessing_3d.md))
 - `glovita_plot_umap`: installed embedding-plotting command
 - [src/glovita/configs](src/glovita/configs): all typed user-facing config blocks
 - [src/glovita/datasets/factory.py](src/glovita/datasets/factory.py): dataset and dataloader assembly
@@ -117,6 +118,7 @@ Notes:
 | `glovita_extract_slice_bags` | MIL bags of 2D slice features from volumes ([docs/mil.md](docs/mil.md)) |
 | `glovita_plot_umap` | UMAP plots of extracted features |
 | `glovita_explain` | explanations of trained runs ([docs/explain.md](docs/explain.md)) |
+| `glovita_preprocess` | dataset preprocessing scripts by name, e.g. raw 3D volumes to `generic_3d_dataset` ([docs/preprocessing_3d.md](docs/preprocessing_3d.md)) |
 
 ## Training: The CLI
 
@@ -191,7 +193,8 @@ Use it when your data is a standard image dataset and you want to avoid writing
 a custom `Dataset` class.
 
 For preprocessed 3D volumes (`.b2nd`), use `generic_3d_dataset`; see
-[docs/nnfoundation.md](docs/nnfoundation.md).
+[docs/nnfoundation.md](docs/nnfoundation.md). Raw volumes (NIfTI, ...) are converted
+into that format as described in [docs/preprocessing_3d.md](docs/preprocessing_3d.md).
 
 ## Important CLI Patterns
 
@@ -245,6 +248,7 @@ glovita_extract_bags --help
 glovita_extract_slice_bags --help
 glovita_plot_umap --help
 glovita_explain --help
+glovita_preprocess --help
 ```
 
 ## A Practical Training Walkthrough
@@ -724,6 +728,7 @@ cases in detail:
 - [docs/mil.md](docs/mil.md): MIL / CLAM / bag-of-features path
 - [docs/video.md](docs/video.md): video encoder and framewise-head path
 - [docs/nnfoundation.md](docs/nnfoundation.md): nnFoundation (nnssl ResEnc / PRIMUS) fine-tuning on 3D volumes
+- [docs/preprocessing_3d.md](docs/preprocessing_3d.md): preprocessing raw 3D volumes into the generic 3D dataset
 - [docs/precomputed_features.md](docs/precomputed_features.md): HDF5 feature loading and extraction
 - [docs/augmentation/policies.md](docs/augmentation/policies.md): augmentation layout and policy extension
 - [docs/datasets/DATASET_STRUCTURE.md](docs/datasets/DATASET_STRUCTURE.md): dataset structure and split conventions

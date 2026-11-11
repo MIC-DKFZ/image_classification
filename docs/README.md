@@ -23,6 +23,7 @@ Then use the topic-specific docs below.
 - [explain.md](explain.md): explaining predictions of MIL and end-to-end models (LRP, faithfulness, mask agreement, figures)
 - [video.md](video.md): video encoders, intermediates, and framewise heads
 - [nnfoundation.md](nnfoundation.md): nnFoundation encoders and the generic 3D dataset
+- [preprocessing_3d.md](preprocessing_3d.md): preprocessing raw 3D volumes (NIfTI, ...) into the generic 3D dataset, dataset adapters, fixed-size derivatives
 - [testing/TEST_RUN_README.md](testing/TEST_RUN_README.md): simple smoke-test examples
 - [../tests/README.md](../tests/README.md): test suite structure and how to run it
 
@@ -46,3 +47,5 @@ If you want to:
   - read [video.md](video.md)
 - fine-tune nnFoundation models on 3D volumes:
   - read [nnfoundation.md](nnfoundation.md)
+- turn raw 3D volumes into a dataset glovita can train on:
+  - read [preprocessing_3d.md](preprocessing_3d.md)

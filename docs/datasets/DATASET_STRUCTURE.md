@@ -102,7 +102,8 @@ labels from `labels.json` (one-hot / integer for multiclass, multi-hot for
 multilabel), and accepts a single split or a list of per-fold splits in
 `splits.json`. Volumes are returned as float32 whatever their stored dtype; a
 channel-less `(X, Y, Z)` volume gets a leading channel axis of size 1. See
-[../nnfoundation.md](../nnfoundation.md).
+[../nnfoundation.md](../nnfoundation.md), and
+[../preprocessing_3d.md](../preprocessing_3d.md) for creating such a dataset from raw volumes.
 
 ### 3. Split-Aware Repo Datasets
 

@@ -10,6 +10,7 @@ from pathlib import Path
 
 import h5py
 import numpy as np
+import pandas as pd
 import pytest
 import torch
 from PIL import Image
@@ -530,26 +531,69 @@ def test_rxrx1_helper_splits_by_experiment_and_drops_unseen_test_sirnas(tmp_path
     assert min(labels.values()) >= 0 and "HUVEC-01_1_B03_1" not in labels
 
 
+def _derive_cli(*args):
+    """`glovita_preprocess generic_3d derive ...` in a fresh process (its workers are spawned)."""
+    return subprocess.run([PYTHON, "-m", "glovita.cli.preprocess", "generic_3d", "derive", *map(str, args),
+                           "--num_workers", "1"], check=True, capture_output=True, text=True, cwd=SRC.parent,
+                          env={"PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"})
+
+
+def test_glovita_preprocess_lists_and_dispatches(capsys):
+    from glovita.cli.preprocess import available_scripts, main
+
+    scripts = available_scripts()
+    assert {"panorama", "generic_3d"} <= set(scripts) and "__init__" not in scripts
+    assert main([]) == 0 and "panorama" in capsys.readouterr().out
+    assert main(["no_such_dataset"]) == 2 and "unknown script" in capsys.readouterr().err
+    with pytest.raises(SystemExit) as exit_info:
+        main(["panorama", "derive", "--help"])
+    assert exit_info.value.code == 0 and "glovita_preprocess panorama derive" in capsys.readouterr().out
+
+
 def test_derive_3d_filters_labels_and_splits_to_cases_with_output(tmp_path: Path):
     src, dst = tmp_path / "src", tmp_path / "dst"
     (src / "images").mkdir(parents=True)
     for c in ("a", "b", "c"):
-        Blosc2IO.save(np.random.default_rng(0).random((1, 6, 6, 6)).astype(np.float32), str(src / "images" / f"{c}.b2nd"))
+        Blosc2IO.save(np.random.default_rng(0).random((1, 6, 6, 6)).astype(np.float32), str(src / "images" / f"{c}.b2nd"),
+                      metadata={"spacing": [2.0, 1.0, 1.0]})
     labels = {"a": 0, "b": 1, "c": 0, "missing": 1}
     (src / "labels.json").write_text(json.dumps(labels))
     (src / "splits.json").write_text(json.dumps([{"train": ["a", "missing"], "val": ["b", "c"], "test": ["c"]}]))
     (src / "dataset.json").write_text(json.dumps({"num_classes": 2, "subtask": "multiclass", "num_cases": 4}))
-    script = SRC / "glovita" / "datasets" / "preprocessing_scripts" / "derive_3d_datasets.py"
-    subprocess.run(
-        [PYTHON, str(script), "resize", "--src", str(src), "--dst", str(dst), "--target_shape", "4", "4", "4",
-         "--num_workers", "1", "--case_ids", "a", "b", "missing"],
-        check=True,
-        capture_output=True,
-        env={"PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"},
-    )
+    _derive_cli("resize", "--src", src, "--dst", dst, "--target_shape", 4, 4, 4, "--case_ids", "a", "b", "missing")
     assert json.loads((dst / "labels.json").read_text()) == {"a": 0, "b": 1}
     assert json.loads((dst / "splits.json").read_text()) == [{"train": ["a"], "val": ["b"], "test": []}]
-    assert json.loads((dst / "dataset.json").read_text())["num_cases"] == 2
+    meta = json.loads((dst / "dataset.json").read_text())
+    assert meta["num_cases"] == 2 and meta["median_spacing"] == [3.0, 1.5, 1.5]  # 6 voxels -> 4: scale 2/3
+    assert Blosc2IO.load(str(dst / "images" / "a.b2nd"))[1]["spacing"] == [3.0, 1.5, 1.5]
+
+
+def test_derive_3d_roi_crop_is_generic(tmp_path: Path):
+    """Multi-channel images padded per channel, masks keep their dtype (labels > 255), any cases.csv columns,
+    no lesion QC unless asked, cases without a spacing are reported instead of assuming 1 mm."""
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    (src / "images").mkdir(parents=True)
+    (src / "masks").mkdir()
+    img = np.stack([np.full((6, 6, 6), -5.0), np.full((6, 6, 6), 7.0)]).astype(np.float32)
+    seg = np.zeros((1, 6, 6, 6), np.uint16)
+    seg[0, 4:, 4:, 4:] = 300  # ROI in the corner: the 4^3 crop leaves the volume
+    for c, meta in (("a", {"spacing": [1.0, 1.0, 1.0]}), ("b", None)):
+        Blosc2IO.save(img, str(src / "images" / f"{c}.b2nd"), metadata=meta)
+        Blosc2IO.save(seg, str(src / "masks" / f"{c}.b2nd"), metadata=meta)
+    (src / "labels.json").write_text(json.dumps({"a": 1, "b": 0}))
+    (src / "splits.json").write_text(json.dumps({"train": ["a"], "val": ["b"]}))
+    (src / "dataset.json").write_text(json.dumps({"num_classes": 2, "subtask": "multiclass"}))
+    (src / "cases.csv").write_text("case_id,site\na,x\nb,y\n")
+    out = _derive_cli("roi_crop", "--src", src, "--dst", dst, "--target_shape", 4, 4, 4, "--roi_labels", 300,
+                      "--case_columns", "site", "absent")
+    assert "ERROR b" in out.stdout and "spacing" in out.stdout and "no columns ['absent']" in out.stdout
+    crop = Blosc2IO.load(str(dst / "images" / "a.b2nd"))[0][...]
+    mask = Blosc2IO.load(str(dst / "masks" / "a.b2nd"))[0][...]
+    assert crop.shape == (2, 4, 4, 4) and set(np.unique(crop[0])) == {-5.0} and set(np.unique(crop[1])) == {7.0}
+    assert mask.dtype == np.uint16 and mask.max() == 300
+    table = pd.read_csv(dst / "cases.csv")
+    assert list(table["site"]) == ["x"] and "lesion_coverage" not in table and bool(table["roi_found"][0])
+    assert json.loads((dst / "labels.json").read_text()) == {"a": 1}
 
 
 def test_generic_3d_config_builds_with_fold(tmp_path: Path):
@@ -717,3 +761,98 @@ def test_generic_3d_without_spacing_keeps_patch_rule(tmp_path: Path):
     dataset_spacing.cache_clear()
     cfg = _anisotropic_3d_dataset(tmp_path, {})
     assert "spacing" not in resolve_augmentation_config(cfg)["kwargs"]
+
+
+def test_generic_3d_preprocessing_multichannel(tmp_path: Path):
+    """generic_3d on synthetic NIfTI: two channels (CT clip + z-score), a mask on another grid, a case
+    without a mask, multilabel labels, grouped splits; the result loads as a generic_3d_dataset."""
+    import sys
+
+    sitk = pytest.importorskip("SimpleITK")
+    pytest.importorskip("nnunetv2")
+    sys.path.insert(0, str(SRC / "glovita" / "datasets" / "preprocessing_scripts"))
+    import pandas as pd
+    from generic_3d import Preprocess3dConfig, preprocess
+
+    rng = np.random.default_rng(0)
+    rows = []
+    for i in range(12):
+        paths = []
+        for ch in range(2):
+            image = sitk.GetImageFromArray((rng.normal(size=(6, 10, 12)) * 300 - 1500 * (ch == 0)).astype(np.float32))
+            image.SetSpacing((0.8, 0.8, 3.0))  # (x, y, z)
+            paths.append(str(tmp_path / f"c{i}_{ch}.nii.gz"))
+            sitk.WriteImage(image, paths[-1])
+        mask = ""
+        if i != 11:
+            seg = sitk.GetImageFromArray((rng.random((3, 5, 6)) > 0.5).astype(np.uint8))
+            seg.SetSpacing((1.6, 1.6, 6.0))  # other grid, same extent: regridded onto the image
+            mask = str(tmp_path / f"c{i}_seg.nii.gz")
+            sitk.WriteImage(seg, mask)
+        rows.append({"case_id": f"c{i}", "image_path": ";".join(paths), "mask_path": mask,
+                     "label": json.dumps([i % 2, i % 2]), "patient": f"p{i // 2}"})
+    cases = pd.DataFrame(rows)
+    out = tmp_path / "out"
+    cfg = Preprocess3dConfig(out_dir=out, name_prefix="Synth", spacings=["1mm", "median"], intensity=["ct", "zscore"],
+                             clip_min=-1024.0, group_column="patient", case_columns=["patient"], n_folds=2,
+                             test_frac=0.25, num_workers=2, mem_budget_gb=4, min_free_gb=0.5, abort_free_gb=0.1)
+    preprocess(cases, cfg)
+
+    root = out / "Synth_median"
+    meta = json.loads((root / "dataset.json").read_text())
+    assert meta["spacing"] == [3.0, 0.8, 0.8] and meta["subtask"] == "multilabel" and meta["num_classes"] == 2
+    assert "per-channel" in meta["normalization"]
+    img, case_meta = Blosc2IO.load(str(root / "images" / "c0.b2nd"))
+    assert img.shape == (2, 6, 10, 12) and case_meta["spacing"] == [3.0, 0.8, 0.8]
+    assert np.allclose([img[0].mean(), img[1].mean()], 0, atol=1e-4)
+    assert Blosc2IO.load(str(out / "Synth_1mm" / "images" / "c0.b2nd"))[0].shape == (2, 18, 8, 10)
+    assert (root / "masks" / "c0.b2nd").exists() and not (root / "masks" / "c11.b2nd").exists()
+    table = pd.read_csv(root / "cases.csv", dtype={"case_id": str})
+    assert table["mask_regridded"].sum() == 11 and list(table.columns[:2]) == ["case_id", "patient"]
+    splits = json.loads((root / "splits.json").read_text())
+    for fold in splits:  # patients never straddle train / val / test
+        owner = {}
+        for part, ids in fold.items():
+            for c in ids:
+                assert owner.setdefault(f"p{int(c[1:]) // 2}", part) == part
+    train, _, test = build_dataloaders(
+        Generic3dDatasetConfig(data_root_dir=root, fold="0", augmentation={"train_policy": "default_3d_1", "test_policy": "shared_default_3d", "patch_size": (4, 8, 8)}), LOADING
+    )
+    x, y = next(iter(train))
+    assert x.shape[1:] == (2, 4, 8, 8) and y.shape[1] == 2 and test is not None
+
+
+def test_generic_3d_standalone_from_a_csv(tmp_path: Path):
+    """No dataset adapter: a CSV case table -> `glovita_preprocess generic_3d preprocess` -> `... derive resize`
+    -> a dataset that trains."""
+    sitk = pytest.importorskip("SimpleITK")
+    pytest.importorskip("nnunetv2")
+    rng = np.random.default_rng(1)
+    rows = ["case_id,image_path,mask_path,label,patient_id,site"]
+    for i in range(9):
+        image = sitk.GetImageFromArray((rng.normal(size=(5, 9, 9)) * 50 + 100 * (i % 3)).astype(np.float32))
+        image.SetSpacing((1.0, 1.0, 2.0))
+        sitk.WriteImage(image, str(tmp_path / f"case{i}.nii.gz"))
+        rows.append(f"case{i},{tmp_path / f'case{i}.nii.gz'},,{i % 3},p{i // 3 if i < 6 else i},s{i % 2}")
+    (tmp_path / "cases.csv").write_text("\n".join(rows) + "\n")
+    out = tmp_path / "out"
+    env = {"PYTHONPATH": str(SRC), "PATH": "/usr/bin:/bin"}
+    cli = [PYTHON, "-m", "glovita.cli.preprocess", "generic_3d"]
+    subprocess.run([*cli, "preprocess", "--cases", tmp_path / "cases.csv", "--out_dir", out, "--name_prefix", "Toy",
+                    "--group_column", "patient_id", "--case_columns", "site", "--n_folds", "2", "--test_frac", "0.34",
+                    "--num_workers", "1", "--mem_budget_gb", "2", "--min_free_gb", "0.5", "--abort_free_gb", "0.1"],
+                   check=True, capture_output=True, text=True, env=env)
+    root = out / "Toy_1mm"
+    meta = json.loads((root / "dataset.json").read_text())
+    assert meta["num_classes"] == 3 and meta["subtask"] == "multiclass" and meta["num_cases"] == 9
+    assert "masks" not in meta and not (root / "masks").exists()
+    assert json.loads((root / "labels.json").read_text())["case4"] == 1
+    assert Blosc2IO.load(str(root / "images" / "case0.b2nd"))[0].shape == (1, 10, 9, 9)
+    assert list(pd.read_csv(root / "cases.csv").columns[:2]) == ["case_id", "site"]
+
+    subprocess.run([*cli, "derive", "resize", "--src", root, "--dst", out / "Toy_small", "--target_shape", "4", "4", "4",
+                    "--num_workers", "1"], check=True, capture_output=True, text=True, env=env)
+    cfg = Generic3dDatasetConfig(data_root_dir=out / "Toy_small", fold="1", augmentation={
+        "train_policy": "default_3d_1", "test_policy": "shared_default_3d", "patch_size": (4, 4, 4)})
+    train, val, test = build_dataloaders(cfg, LOADING)
+    assert next(iter(train))[0].shape[1:] == (1, 4, 4, 4) and test is not None

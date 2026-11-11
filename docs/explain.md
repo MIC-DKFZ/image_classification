@@ -101,8 +101,8 @@ TiffSlide when installed, else tifffile for TIFF-based formats). Slides are only
 the pyramid level that a figure or mask needs, never fully at level 0.
 
 `--path_map OLD=NEW` rewrites path prefixes stored in run configs and data files, e.g.
-to run on a workstation that mounts the cluster share elsewhere:
-`--path_map /cluster/share/project=/home/user/project`.
+when the data sits at another path than during training (another machine, a moved
+folder): `--path_map /old/data/root=/new/data/root`.
 `--case_ids` and `--max_cases` restrict the cases, e.g. to split a long run over several
 jobs (each with its own `--output_dir`).
 

@@ -91,7 +91,8 @@ The fold is selected with `--data.fold` (default: fold 0, or every fold up to
 `glovita_infer`.
 
 Images are expected to be preprocessed channel-first volumes; no intensity
-normalization is applied at load time.
+normalization is applied at load time. [preprocessing_3d.md](preprocessing_3d.md)
+describes how to create such a dataset from raw volumes (NIfTI, ...).
 
 ## Augmentation
 
