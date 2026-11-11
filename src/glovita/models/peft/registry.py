@@ -226,7 +226,9 @@ def apply_peft(model: nn.Module, config: PeftConfig) -> nn.Module:
             model,
             repadapter_bottleneck=config.repadapter_bottleneck,
             repadapter_groups=config.repadapter_groups,
-            repadapter_scale_init=config.repadapter_scale_init,
+            repadapter_scale=config.repadapter_scale,
+            repadapter_dropout=config.repadapter_dropout,
+            repadapter_placement=config.repadapter_placement,
         )
 
     elif isinstance(config, FacTConfig):

@@ -247,6 +247,10 @@ def main():
         dataset_json["num_pdac"] = int(sum(int(v) for v in out_labels.values()))
     if args.mode == "resize":
         dataset_json["spacing"] = "per case, see cases.csv"
+        # numeric summary for anisotropy-aware augmentation (glovita.datasets.generic_3d_dataset.dataset_spacing)
+        case_spacings = [results[c]["spacing_zyx"] for c in done if results[c].get("spacing_zyx")]
+        if case_spacings:
+            dataset_json["median_spacing"] = [round(float(v), 4) for v in np.median(np.asarray(case_spacings), axis=0)]
     (dst / "dataset.json").write_text(json.dumps(dataset_json, indent=2))
 
     rows = [results[c] for c in case_ids if c in results]

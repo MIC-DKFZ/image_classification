@@ -120,9 +120,27 @@ class ExplainConfig(BaseModel):
     input_relevance: bool = Field(
         default=False,
         description=(
-            "MIL: carry each instance's LRP relevance through the bag's encoder onto the image (conservative LRP; 3D images, "
-            "bags of an extractor with an instance adapter: glovita_extract_bags, glovita_extract_slice_bags; needs the images and preferably a GPU)."
+            "MIL: carry each instance's LRP relevance through the bag's encoder onto the image (conservative LRP; bags of an extractor "
+            "with an instance adapter: glovita_extract_bags (any encoder), glovita_extract_slice_bags, tile bags with tile_* attributes "
+            "or options; needs the images and preferably a GPU)."
         ),
+    )
+    tile_encoder: str | None = Field(
+        default=None,
+        description=(
+            "MIL tile bags: the encoder that extracted the tile features, as glovita encoder config JSON (e.g. "
+            "'{\"encoder_type\": \"timm\", \"type\": \"vit_small_patch16_224\"}') or a path to such a JSON file; replaces the bag file's "
+            "tile_encoder attribute (needed for bags converted from CLAM / TRIDENT, see docs/explain.md)."
+        ),
+    )
+    tile_encoder_weights: Path | None = Field(default=None, description="MIL tile bags: weights of the tile encoder (state dict or glovita run checkpoint).")
+    tile_read_level: int | None = Field(default=None, ge=0, description="MIL tile bags: pyramid level the tiles were read at. None: the bag attribute, else 0.")
+    tile_size: list[int] | None = Field(default=None, description="MIL tile bags: encoder input size [h, w] (or one int) after resizing the read tile. None: the bag attribute, else no resize.")
+    tile_mean: list[float] | None = Field(default=None, description="MIL tile bags: per-channel mean of [0, 1] intensities. None: the bag attribute, else ImageNet.")
+    tile_std: list[float] | None = Field(default=None, description="MIL tile bags: per-channel std of [0, 1] intensities. None: the bag attribute, else ImageNet.")
+    tile_feature: Literal["auto", "pooled", "cls", "mean", "patch_mean"] | None = Field(
+        default=None,
+        description="MIL tile bags: how the stored feature comes from forward_features (see TileInputs). None: the bag attribute, else auto.",
     )
     input_block: int = Field(
         default=8, ge=1, description="MIL: edge length of the blocks the input relevance is summed over (at most the instance extent per axis)."

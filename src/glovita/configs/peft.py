@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Annotated, List, Literal, Optional, Union
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 # ---------------------------------------------------------------------------
@@ -211,13 +211,27 @@ class ConvpassConfig(BaseModel):
 
 
 class RepAdapterConfig(BaseModel):
-    """Parallel bottleneck adapter (down → GroupNorm → up, learnable scale) on every linear layer of
-    the blocks, inspired by RepAdapter. Its GroupNorm normalises over the tokens, so unlike the
-    official RepAdapter it is not re-parameterisable into the backbone weights."""
+    """RepAdapter as in the official implementation: a linear bottleneck x + s * B(dropout(A x)) (A dense,
+    B grouped, zero-initialised) after the pre-attention and the pre-MLP norm of every block; re-parameterisable
+    into q/k/v and the MLP input after training (glovita.models.peft.rep_adapter.merge_rep_adapters)."""
     method: Literal["rep_adapter"] = "rep_adapter"
-    repadapter_bottleneck: int = Field(default=8, ge=1)
-    repadapter_groups: int = Field(default=2, ge=1)
-    repadapter_scale_init: float = 0.001
+    repadapter_bottleneck: int = Field(default=8, ge=1, description="Bottleneck width (official: 8).")
+    repadapter_groups: int = Field(default=2, ge=1, description="Groups of the up-projection B (official: 2); must divide the bottleneck and the width.")
+    repadapter_scale: float = Field(
+        default=1.0,
+        description="Fixed scale s of the adapter branch, a per-dataset hyperparameter in the paper (official configs e.g. 0.1 for CIFAR-100; 1 is the module default).",
+    )
+    repadapter_dropout: float = Field(default=0.1, ge=0.0, lt=1.0, description="Dropout on the bottleneck (official: 0.1).")
+    repadapter_placement: Literal["block", "attn"] = Field(
+        default="block",
+        description="'block' (official RepBlock): adapters before the attention and the MLP; 'attn' (RepAttn): before the attention only.",
+    )
+
+    @model_validator(mode="after")
+    def _groups_divide_bottleneck(self):
+        if self.repadapter_bottleneck % self.repadapter_groups:
+            raise ValueError("repadapter_groups must divide repadapter_bottleneck.")
+        return self
 
 
 # ---------------------------------------------------------------------------

@@ -25,6 +25,7 @@ import numpy as np
 import torch
 from tqdm import tqdm
 
+from glovita.training.checkpoint_io import load_run_checkpoint
 from glovita.explain.metrics import region_metrics
 from glovita.explain.readers import build_reader, resample_nearest
 from glovita.explain.relevance import faithfulness_sign, target_vector
@@ -288,7 +289,7 @@ class _ModelRun:
             raise SkipRun(f"{getattr(data, 'task', '?')} run: explanations need a classification run")
         root = config.data_root_dir or map_path(data.data_root_dir)
         data = data.model_copy(update={"data_root_dir": root})
-        state = torch.load(ckpt_path, map_location="cpu", mmap=True)
+        state = load_run_checkpoint(ckpt_path, mmap=True)
         loader = _build_loader(data, self.run_config, ckpt_path, state, DataloadingConfig(batch_size=1, num_workers=0), config.split)
         self.dataset = loader.dataset
         self.model = _load_model(ckpt_path, state).to(device).eval()

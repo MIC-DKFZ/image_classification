@@ -199,6 +199,43 @@ def test_single_logit_probabilities():
     assert torch.allclose(two.sum(1), torch.ones(1))
 
 
+def test_single_logit_binary_train_then_infer_end_to_end(tmp_path, capsys):
+    """glovita_train with num_classes=1 (BCE on one logit), then glovita_infer's ensemble on the test split."""
+    from glovita.cli import train as train_cli
+    from glovita.cli.infer import run_inference
+
+    root = make_2d_dataset(tmp_path / "data", labels={f"img{i:02d}.png": i % 2 for i in range(12)})
+    for seed in (0, 1):  # two runs for an ensemble
+        config = RootConfig.model_validate({
+            **run_2d(root, num_classes=1), "exp_dir": str(tmp_path / "exp"), "logger": {"backend": "none"},
+            "task": {"metrics": ["acc", "auroc", "f1_per_class"]},
+            "training": {"epochs": 1, "precision": "no", "seed": seed}, "optimizer": {"lr": 1e-3, "warmup_epochs": 0},
+        })
+        train_cli.main(config)
+    runs = sorted((tmp_path / "exp").glob("*/*/*/checkpoints/last.pt"))
+    assert len(runs) == 2
+    out = tmp_path / "preds.pt"
+    run_inference(infer_config(tmp_path / "exp" / "generic_image_dataset", pred_output=out))
+    printed = capsys.readouterr().out
+    assert "Ensemble of 2 runs" in printed and "AUROC" in printed
+    saved = torch.load(out, weights_only=False)
+    assert saved["case_ids"] == ["img09", "img10", "img11"]
+    probs = saved["probs"]
+    assert probs.shape in ((3,), (3, 1)) and ((probs >= 0) & (probs <= 1)).all()
+    assert set(saved["preds"].tolist()) <= {0, 1}
+    assert len(saved["runs"][0]["metrics"]["F1_per_class"]) == 2
+
+    # glovita_extract_features from a real training checkpoint (optimizer / scheduler / RNG state inside)
+    from glovita.cli.extract_features import ExtractConfig, run_extraction
+    from glovita.configs.dataloading import DataloadingConfig
+
+    run_extraction(ExtractConfig(checkpoint_path=runs[0], output_dir=tmp_path / "feats", split="test",
+                                 dataloading=DataloadingConfig(**LOADING)))
+    (features,) = (tmp_path / "feats").glob("*.h5")
+    with h5py.File(features) as f:
+        assert f["features"].shape[0] == 3
+
+
 # ---------------------------------------------------------------------------
 # glovita_extract_features
 

@@ -30,6 +30,7 @@ import numpy as np
 import torch
 from tqdm import tqdm
 
+from glovita.training.checkpoint_io import load_run_checkpoint
 from glovita.explain.geometry import BagGeometry, InstanceBoxes, bag_attr
 from glovita.explain.metrics import region_metrics
 from glovita.explain.readers import build_reader, resample_nearest
@@ -67,7 +68,7 @@ class _Run:
         self.dataset = PrecomputedFeaturesDataset(self.bags_file, **kwargs)
         if not self.dataset.is_bag_dataset:
             raise SkipRun(f"{self.bags_file} holds instance features, not bags: not a MIL run")
-        state = torch.load(ckpt_path, map_location="cpu", mmap=True)
+        state = load_run_checkpoint(ckpt_path, mmap=True)
         self.head = _load_model(ckpt_path, state).head.eval()
         if not getattr(self.head, "consumes_raw_features", False):
             raise SkipRun(f"head {type(self.head).__name__} does not take bags: not a MIL run")
@@ -266,13 +267,14 @@ def _input_pass(run: _Run, index: int, config: ExplainConfig, row: dict, arrays:
     lrp = explained["lrp"].numpy()
     stored = features if run.standardize is None else features * run.standardize[1] + run.standardize[0]
     head = copy.deepcopy(run.head).to(device).eval()
-    volume = run.image_reader.read_channels(case_id)
+    volume = _case_input(run, inputs, case_id)
     result = case_input_relevance(
         head, inputs, case_id, volume, arrays["box_start"], coords, explained["lrp_scale"], stored,
         run.standardize, np.arange(len(lrp)), device, autocast_dtype(config.precision, device), config.token_batch_size,
         config.grad_checkpointing, report,
     )
-    block = tuple(min(config.input_block, int(s)) for s in arrays["box_size"].min(axis=0))
+    # on the map grid (tile bags: a downsampled level-0 grid with map_scale map pixels per image pixel)
+    block = tuple(max(1, min(config.input_block, int(math.ceil(s * result["map_scale"])))) for s in arrays["box_size"].min(axis=0))
     blocks = block_sums(result["map"], block)
     arrays.update(input_relevance=blocks.astype(np.float32), input_block=np.array(block), input_assigned=result["assigned"])
     fractions = np.array([a / r if r != 0 else math.nan for a, r in zip(result["assigned"], lrp)])
@@ -313,6 +315,32 @@ def _input_figure(run: _Run, config: ExplainConfig, row: dict, input_data: tuple
         context_mask=mask_region(mask, config.context_labels) if mask is not None else None,
         axes_names=run.geometry.image_axes,
         first_axis_up=config.first_axis_up,
+    )
+    plot_volume(figure, path)
+
+
+def _input_figure_2d(run: _Run, config: ExplainConfig, row: dict, input_data: tuple, path: Path) -> None:
+    """2D images and slides: the input relevance (block sums) as an overlay on the image at the map's resolution."""
+    from glovita.explain.model_run import block_label, spread_blocks
+    from glovita.explain.plotting import VolumeFigure, plot_volume
+
+    blocks, block, shape = input_data
+    case_id = row["case_id"]
+    image = None
+    if config.use_images:
+        image, _ = run.image_reader.downsampled(case_id, max(int(np.prod(shape)), 1), channels=True)
+        image = np.stack([resample_nearest(channel, shape) for channel in image])
+        image = image if image.shape[0] in (1, 3) else image[0]
+    mask = run.mask_on_image(case_id, shape)
+    figure = VolumeFigure(
+        case_id=case_id,
+        title=_title(row, f"lrp on the image (summed per {block_label(block)} map-pixel block) for class {row['target_class']}: score {row['score']:.2f}"),
+        relevance=spread_blocks(blocks, block, shape),
+        image=image,
+        target_mask=mask_region(mask, config.target_labels) if mask is not None else None,
+        context_mask=mask_region(mask, config.context_labels) if mask is not None else None,
+        axes_names=run.geometry.image_axes,
+        unit="pixel",
     )
     plot_volume(figure, path)
 
@@ -397,9 +425,22 @@ def _figure_2d(run: _Run, index: int, config: ExplainConfig, row: dict, arrays: 
     plot_volume(figure, path)
 
 
+def _tile_overrides(config: ExplainConfig) -> dict:
+    """Tile-adapter attributes given on the command line (for bag files converted from other tools)."""
+    return {key: getattr(config, key, None) for key in ("tile_encoder", "tile_encoder_weights", "tile_read_level", "tile_size",
+                                                         "tile_mean", "tile_std", "tile_feature")}
+
+
+def _case_input(run: _Run, inputs, case_id: str):
+    """What the adapter encodes a case from: its own lazy source (slides) or the whole case array."""
+    if hasattr(inputs, "case_source"):
+        return inputs.case_source(run.image_reader, case_id)
+    return run.image_reader.read_channels(case_id)
+
+
 def _build_inputs(run: _Run, config: ExplainConfig, map_path, device: torch.device, need_tokens: bool):
     """The instance adapter of the bag file (one encoder for token and input relevance), or None with a message."""
-    from glovita.explain.instance_input import build_instance_inputs
+    from glovita.explain.instance_input import build_instance_inputs, has_tokens
 
     if run.image_reader is None:
         print("  no token / input relevance: the case images are not found")
@@ -408,12 +449,14 @@ def _build_inputs(run: _Run, config: ExplainConfig, map_path, device: torch.devi
         print(f"  no token / input relevance: head {type(run.head).__name__} has no LRP support (explain_instances)")
         return None
     try:
-        inputs = build_instance_inputs(run.attrs, map_path, device, run.root, autocast_dtype(config.precision, device), config.token_batch_size)
+        inputs = build_instance_inputs(run.attrs, map_path, device, run.root, autocast_dtype(config.precision, device),
+                                       config.token_batch_size, overrides=_tile_overrides(config))
     except Exception as error:  # an optional extra: report and go on with the instance relevances
         print(f"  no token / input relevance: {type(error).__name__}: {error}")
         return None
-    if need_tokens and not hasattr(inputs, "token_grids"):
-        print(f"  no token relevance: {type(inputs).__name__} features are not token means (e.g. a CLS token)")
+    if need_tokens and not has_tokens(inputs):
+        what = type(getattr(inputs, "encoder", inputs)).__name__
+        print(f"  no token relevance: {type(inputs).__name__} ({what}) features are not token means (e.g. a CLS token or tiles)")
     return inputs
 
 
@@ -421,7 +464,7 @@ def _adapter_check(run: _Run, inputs, case_id: str, arrays: dict, config: Explai
     from glovita.explain.instance_input import adapter_rule_check
 
     features, coords = run.bag(run.case_ids.index(case_id))
-    check = adapter_rule_check(inputs, case_id, run.image_reader.read_channels(case_id), arrays["box_start"][0], coords[0], device,
+    check = adapter_rule_check(inputs, case_id, _case_input(run, inputs, case_id), arrays["box_start"][0], coords[0], device,
                                autocast_dtype(config.precision, device), config.grad_checkpointing)
     ratio = check["ratio"]
     tolerance = RULE_CHECK_TOLERANCE * (5 if autocast_dtype(config.precision, device) is not None else 1)
@@ -473,15 +516,14 @@ def explain_run(ckpt_path: Path, config: ExplainConfig, map_path) -> dict:
     figure_ids = set(config.figure_cases or figure_selection(rows, config.num_figures)) & explained_ids if draw else set()
     device = torch.device(config.device or ("cuda" if torch.cuda.is_available() else "cpu"))
     sub_ids = explained_ids if config.token_cases == "all" else figure_ids
-    three_d = draw and run.geometry.ndim == 3
+    from glovita.explain.instance_input import has_tokens
+
     token_ids = set(sub_ids) if config.token_relevance and draw else set()
-    input_ids = set(sub_ids) if config.input_relevance and three_d else set()
-    if config.input_relevance and draw and not three_d:
-        print("  no input relevance: implemented for 3D images (patch and slice bags)")
+    input_ids = set(sub_ids) if config.input_relevance and draw else set()
     inputs = _build_inputs(run, config, map_path, device, bool(token_ids)) if token_ids or input_ids else None
     if inputs is None:
         token_ids, input_ids = set(), set()
-    elif not hasattr(inputs, "token_grids"):
+    elif not has_tokens(inputs):
         token_ids = set()
 
     by_id = {r["case_id"]: (i, r) for i, r in zip(indices, rows)}
@@ -506,8 +548,10 @@ def explain_run(ckpt_path: Path, config: ExplainConfig, map_path) -> dict:
                     _figure(run, index, config, row, arrays, path, token_data)
                 else:
                     _figure_2d(run, index, config, row, arrays, path)
-                if input_data is not None:
+                if input_data is not None and run.geometry.ndim == 3:
                     _input_figure(run, config, row, input_data, out_dir / "figures" / f"{file_name(case_id)}_input.png")
+                elif input_data is not None:
+                    _input_figure_2d(run, config, row, input_data, out_dir / "figures" / f"{file_name(case_id)}_input.png")
 
     summary = summaries(rows, config.group_by)
     summary["checks"] = checks

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -21,6 +23,7 @@ class MlflowLogger(ExperimentLogger):
         default_tracking_uri: str | None = None,
         group: str,
         extra_tags: list[str] | None = None,
+        resume_id: str | None = None,
     ) -> None:
         try:
             import mlflow
@@ -33,6 +36,10 @@ class MlflowLogger(ExperimentLogger):
         self._mlflow = mlflow
         tracking_uri = config.tracking_uri or default_tracking_uri
         if tracking_uri is not None:
+            if tracking_uri.startswith("file:") or "://" not in tracking_uri:
+                # MLflow >= 3.x refuses file stores unless opted in; the file store suits many concurrent cluster
+                # jobs on a shared file system better than SQLite (use a sqlite:// or http:// URI to switch)
+                os.environ.setdefault("MLFLOW_ALLOW_FILE_STORE", "true")
             if tracking_uri.startswith("file:"):
                 from urllib.parse import urlparse
                 from urllib.request import url2pathname
@@ -46,7 +53,18 @@ class MlflowLogger(ExperimentLogger):
             tags["tags"] = ",".join(config.tags)
         if extra_tags:
             tags["extra_tags"] = ",".join(extra_tags)
-        self._run = mlflow.start_run(run_name=config.run_name, tags=tags)
+        self._run = None
+        if resume_id is not None:
+            try:  # continue the interrupted run
+                self._run = mlflow.start_run(run_id=resume_id)
+            except Exception as exc:  # noqa: BLE001 - e.g. another tracking store
+                print(f"MLflow run {resume_id} cannot be continued ({exc}); starting a new run.")
+        if self._run is None:
+            self._run = mlflow.start_run(run_name=config.run_name, tags=tags)
+
+    @property
+    def run_id(self) -> str | None:
+        return self._run.info.run_id
 
     def log_config(self, payload: Mapping[str, Any]) -> None:
         flat = flatten_mapping(make_json_safe(dict(payload)))

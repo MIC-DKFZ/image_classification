@@ -94,7 +94,7 @@ Optional extras:
 ```bash
 pip install -e .[wandb]          # Weights & Biases logger
 pip install -e .[mlflow]         # MLflow logger
-pip install -e .[explain]        # glovita_explain readers for NIfTI and TIFF/whole-slide images
+pip install -e .[explain]        # glovita_explain readers for NIfTI and TIFF/whole-slide images (incl. TiffSlide region reads)
 pip install -e .[preprocessing]  # dataset preprocessing scripts (SimpleITK, nnU-Net resampling)
 ```
 
@@ -289,7 +289,9 @@ glovita_train \
 ```
 
 If `--logger.tracking_uri` is unset, MLflow currently defaults to a local store
-under `./experiments/mlflow`.
+under `./experiments/mlflow`. Local file stores are opted into automatically
+(`MLFLOW_ALLOW_FILE_STORE=true`), which MLflow >= 3 otherwise refuses; pass a
+`sqlite:///...` or server URI to use a database backend instead.
 
 ### Select The Best-Checkpoint Metric Explicitly
 
@@ -316,9 +318,17 @@ per-class only). Unknown names are rejected when training starts.
 - `--data.num_classes 1` with a classification task trains a single-logit
   binary classifier (BCE on the logit, binary metrics on its sigmoid).
 - `--training.resume` continues an interrupted run from its `last.pt` (model,
-  optimizer, scheduler, scaler, RNG states and metrics history): `True` resumes
-  the run of the given `--logger.group`, or pass a run directory, a `last.pt`
-  or a CV group directory (finished folds are skipped).
+  optimizer, scheduler, scaler, RNG states, data and sampler seeds, GPS masks,
+  AdaLoRA rank-allocation state and metrics history): `True` resumes the run of
+  the given `--logger.group`, or pass a run directory, a `last.pt` or a CV group
+  directory (finished folds are skipped; a fold interrupted during its final
+  full validation only reruns that). The same command can be resubmitted: with
+  `True` and no `last.pt` yet the fold starts from scratch in that directory.
+  W&B and MLflow continue the same run (id kept in `logger_run.json`). A resumed
+  run reproduces the uninterrupted one exactly on the same hardware, also with
+  persistent DataLoader workers: training workers reseed before every batch from
+  the run's data seed, the epoch and the batch's sample indices, and shuffling
+  is seeded per epoch.
 - `--task.metric_computation_mode stepwise` shows running metrics in the
   progress bar; logged metrics are always computed over the whole epoch.
 
@@ -602,7 +612,9 @@ Shared policies currently include:
 
 - 2D:
   - `default_2d_1` to `default_2d_5`
-  - `default_2d_randaugment`
+  - `default_2d_randaugment` (like the CIFAR / ImageNet RandAugment and
+    AutoAugment policies, except `timm_randaugment`, it runs on float tensors and
+    accepts any channel count and bit depth)
 - 3D:
   - `default_3d_1` to `default_3d_4`
   - `default_nnunet`

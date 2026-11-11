@@ -122,12 +122,18 @@ Policy kwargs (pass them as a JSON object with `train_kwargs` / `test_kwargs`):
 - `mirror_axes` (train, default `[0, 1, 2]`): spatial axes that may be flipped.
   Mirroring swaps left and right: restrict it (e.g. `[0, 1]`, or `[]`) when
   labels depend on laterality.
-- `spacing` (train, default unset), `anisotropy_threshold` (default 3): when
+- `spacing` (train; for `generic_3d_dataset` read automatically from
+  `dataset.json`, see below; otherwise unset), `anisotropy_threshold` (default 3): when
   max/min of `spacing` exceeds the threshold (or, without `spacing`, max/min of
   `patch_size`, nnU-Net's do_dummy_2D_data_aug rule), rotations and scaling are
   restricted to the plane of the high-resolution axes and low-resolution
   simulation leaves the low-resolution axis alone. Isotropic data and patches
   keep full 3D rotations.
+  For `generic_3d_dataset` the spacing comes from `dataset.json`
+  (`median_spacing`, else a numeric `spacing`, both in the volumes' spatial
+  axis order, e.g. `[z, y, x]` for `(C, z, y, x)` arrays), or, when neither is
+  numeric, from the median of the per-case `spacing` in the `.b2nd` metadata.
+  An explicit `train_kwargs.spacing` overrides it.
 - `rotation_axes` (train, default unset = all axes, or the low-resolution axis
   for anisotropic data): axes to rotate around.
 - `padding_mode_image` (`"zeros"`, `"constant"`, `"border"`, `"reflection"`)
@@ -155,13 +161,28 @@ taken to be on the 0..255 scale of glovita's native image loading. The
 albumentations-based policies (`default_2d_1`..`default_2d_5`,
 `shared_default_2d`, AID, PCam, ChestXray14) handle grayscale, RGB and
 multi-channel uint8/uint16/float input; for images with 2 or 4+ channels
-colour jitter only changes brightness/contrast per channel. The PIL-based
-policies (`default_2d_randaugment`, the CIFAR and ImageNet policies) work on
-8-bit grayscale and RGB images: 1- or 3-channel arrays with values in
-[0, 255] (native loading with `intensity="dtype"` or `"minmax"`) are rounded to
-8-bit PIL images first; other channel counts or value ranges (e.g.
-`intensity="raw"`) raise a `ValueError` pointing to the albumentations-based
-policies.
+colour jitter only changes brightness/contrast per channel.
+
+RandAugment / AutoAugment (`default_2d_randaugment`, all CIFAR and ImageNet
+policies except `timm_randaugment`) run as float tensor ops
+([randaugment.py](../../src/glovita/augmentation/policies/two_dim/randaugment.py)):
+any channel count, uint8/uint16/float input, with full float precision (16-bit
+data is never quantised to 8 bits). Images are converted to float CHW in [0, 1]
+with the scale above; float images outside [0, 255] (e.g. `intensity="raw"`)
+raise a `ValueError`. The ops follow PIL's definitions (8-bit inputs agree with
+PIL within about one grey level) with these generalisations:
+
+- shear uses bilinear instead of bicubic interpolation (no tensor bicubic affine);
+- contrast blends towards the mean luma for RGB and the mean over all channels
+  otherwise; colour (saturation) is the identity for non-RGB images;
+- posterize / solarize act on the 8-bit scale (`x * 255`); posterize to 8 bits
+  is the identity;
+- autocontrast stretches each channel to [0, 1]; equalize uses PIL's 256-level
+  lookup table per channel, interpolated between levels;
+- fill colours (0..255 RGB) are fitted to the channel count like `mean`/`std`.
+
+`timm_randaugment` stays on timm's PIL implementation: 8-bit grayscale or RGB
+only (other input raises a `ValueError`).
 
 ## Dataset-Specific Defaults
 

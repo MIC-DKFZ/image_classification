@@ -10,6 +10,7 @@ import torch
 from pydantic import BaseModel, Field
 from tqdm import tqdm
 
+from glovita.training.checkpoint_io import load_run_checkpoint
 from glovita.cli.infer import _dataset_case_ids, _evaluation_data, _load_run_config, _strip_compile_prefix
 from glovita.configs.cli import parse_cli
 from glovita.configs.data import DataConfig
@@ -162,7 +163,7 @@ def _resolve_runtime_config(config: ExtractConfig) -> tuple[DataConfig, ModelCon
         data_config = _evaluation_data(config.data, root_config.data, split="test")
         model_config = config.model if config.model is not None else root_config.model
         peft_config = config.peft if config.peft.method != "full_finetuning" else root_config.peft
-        state = torch.load(config.checkpoint_path, map_location="cpu", mmap=True)
+        state = load_run_checkpoint(config.checkpoint_path, mmap=True)
         model_config = use_finetuned_checkpoint(model_config, config.checkpoint_path, state)
         resolve_encoder_input_shape(data_config, model_config)
         return data_config, model_config, peft_config
@@ -176,7 +177,7 @@ def _resolve_runtime_config(config: ExtractConfig) -> tuple[DataConfig, ModelCon
 
 
 def _load_checkpoint_weights(model: torch.nn.Module, checkpoint_path: Path) -> None:
-    state = torch.load(checkpoint_path, map_location="cpu")
+    state = load_run_checkpoint(checkpoint_path)
     state_dict = state.get("model", state.get("state_dict"))
     if state_dict is None:
         raise KeyError(

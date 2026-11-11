@@ -609,3 +609,79 @@ def test_gps_calibration_uses_the_loader_batches_and_collate():
     model = apply_peft(model, peft_config("gps"))
     calculate_gradient(_DictModel(model), batches, nn.CrossEntropyLoss())
     assert model.model.blocks[0].attn.qkv.weight.grad is not None
+
+
+def test_gps_calibration_does_not_leave_persistent_workers_running():
+    from glovita.models.peft.gps import calibration_batches
+
+    data = torch.utils.data.TensorDataset(torch.randn(8, 3), torch.arange(8))
+    loader = torch.utils.data.DataLoader(data, batch_size=2, num_workers=2, persistent_workers=True)
+    assert len(calibration_batches(loader, 1)) == 1
+    assert loader._iterator is None
+    assert len(list(loader)) == 4  # the loader still works afterwards
+
+
+# ---------------------------------------------------------------------------
+# RepAdapter (official design)
+# ---------------------------------------------------------------------------
+
+def _trained_rep_adapter(encoder, **overrides):
+    """A RepAdapter model with non-zero (as if trained) adapter weights."""
+    from glovita.models.peft.rep_adapter import RepAdapterModule
+
+    model, x = build(encoder)
+    model = apply_peft(model, peft_config("rep_adapter", **overrides))
+    torch.manual_seed(1)
+    for module in model.modules():
+        if isinstance(module, RepAdapterModule):
+            nn.init.normal_(module.conv_B.weight, std=0.2)
+            nn.init.normal_(module.conv_B.bias, std=0.2)
+            nn.init.normal_(module.conv_A.bias, std=0.2)
+    return model.eval(), x
+
+
+def test_rep_adapter_follows_the_official_design():
+    from glovita.models.peft.arch import find_blocks
+    from glovita.models.peft.rep_adapter import RepAdapterModule
+
+    model, _ = build("timm_vit")
+    model = apply_peft(model, peft_config("rep_adapter", repadapter_scale=0.1))
+    blocks = find_blocks(model.model)
+    for _, blk, _ in blocks:
+        for name in ("adapter_attn", "adapter_mlp"):
+            adapter = getattr(blk, name)
+            assert isinstance(adapter, RepAdapterModule)
+            assert adapter.conv_A.out_features == 8 and adapter.conv_B.groups == 2 and adapter.scale == 0.1
+            assert adapter.dropout.p == 0.1
+            assert torch.count_nonzero(adapter.conv_B.weight) == 0 and torch.count_nonzero(adapter.conv_A.bias) == 0
+    trainable = {n for n, p in model.named_parameters() if p.requires_grad}
+    assert all("adapter_" in n or n.startswith(("head", "cls_head")) or ".head." in n for n in trainable), trainable
+    assert sum("adapter_" in n for n in trainable) == 2 * len(blocks) * 4  # A, B weights and biases per adapter
+
+    attn_only, _ = build("timm_vit")
+    attn_only = apply_peft(attn_only, peft_config("rep_adapter", repadapter_placement="attn"))
+    assert all(not hasattr(blk, "adapter_mlp") for _, blk, _ in find_blocks(attn_only.model))
+
+    with pytest.raises(ValueError):
+        peft_config("rep_adapter", repadapter_bottleneck=8, repadapter_groups=3)
+
+
+@pytest.mark.parametrize("encoder", ["timm_vit", "timm_eva", "hf_vit", "hf_dinov2", "hf_dinov3", "primus"])
+def test_rep_adapter_merges_into_the_backbone(encoder):
+    from glovita.models.peft.rep_adapter import merge_rep_adapters
+
+    model, x = _trained_rep_adapter(encoder)
+    with torch.no_grad():
+        before = model(x)
+    assert merge_rep_adapters(model) > 0
+    with torch.no_grad():
+        after = model(x)
+    assert torch.allclose(before, after, atol=1e-4, rtol=1e-4), (before - after).abs().max()
+
+    # the merged state is saved: a reloaded merged model does not apply the adapters twice (merging may add
+    # biases to bias-free projections, so a merged state loads into a merged model)
+    clone, _ = _trained_rep_adapter(encoder, repadapter_scale=0.5)
+    merge_rep_adapters(clone)
+    clone.load_state_dict(model.state_dict())
+    with torch.no_grad():
+        assert torch.allclose(clone(x), before, atol=1e-4, rtol=1e-4)

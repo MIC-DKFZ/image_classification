@@ -34,12 +34,13 @@ from sklearn.model_selection import StratifiedShuffleSplit
 from torch.utils.data import DataLoader, Dataset, Subset, WeightedRandomSampler
 from torchvision.datasets import CIFAR10, CIFAR100, ImageNet
 
+from glovita.augmentation.policies.metadata import mark_encoder_default
 from glovita.augmentation.policies.registry import build_transforms, resolve_policy_names
-from glovita.datasets.generic_3d_dataset import Generic3DDataset
+from glovita.datasets.generic_3d_dataset import Generic3DDataset, dataset_spacing
 from glovita.datasets.generic_image_dataset import GenericImageDataset
 from glovita.datasets.precomputed_features import PrecomputedFeaturesDataset
 from glovita.datasets.splits import check_no_folds, split_names
-from glovita.datasets.utils import seed_worker
+from glovita.datasets.utils import EpochBatchSeeder, seed_worker
 from glovita.configs.data import DataConfig
 from glovita.configs.dataloading import DataloadingConfig
 
@@ -73,7 +74,20 @@ def _resolve_augmentation_kwargs(config: DataConfig, encoder_preprocessing: dict
     for key, value in data_overrides.items():
         if value is not None:
             kwargs[key] = value
+    kwargs.update(_dataset_defaults(config))
     return kwargs
+
+
+def _dataset_defaults(config: DataConfig) -> dict:
+    """Augmentation defaults read from the data itself, below explicit settings and ignored by policies without them.
+
+    Generic 3D datasets: ``spacing`` from dataset.json (or the per-case metadata), so the 3D train policies restrict
+    rotation, scaling and low-resolution simulation for anisotropic data; ``train_kwargs.spacing`` overrides it.
+    """
+    if getattr(config, "dataset", None) != "generic_3d_dataset" or config.data_root_dir is None:
+        return {}
+    spacing = dataset_spacing(str(config.data_root_dir), config.dataset_kwargs.get("images_dir", "images"))
+    return {} if spacing is None else {"spacing": mark_encoder_default(spacing)}
 
 
 def _resolve_train_augmentation_kwargs(config: DataConfig) -> dict:
@@ -626,15 +640,19 @@ def _validate_labels(config: DataConfig, datasets: dict[str, Dataset | None]) ->
         )
 
 
-def _build_common_loader_kwargs(dataloading: DataloadingConfig) -> dict:
-    """Translate `DataloadingConfig` into `torch.utils.data.DataLoader` kwargs."""
+def _build_common_loader_kwargs(dataloading: DataloadingConfig, train: bool = False) -> dict:
+    """Translate `DataloadingConfig` into `torch.utils.data.DataLoader` kwargs.
+
+    Training loaders get an `EpochBatchSeeder` (worker randomness per epoch and batch, so resumed runs continue
+    exactly also with persistent workers); evaluation loaders the plain per-worker seeding.
+    """
     kwargs = {
         "num_workers": dataloading.num_workers,
         "pin_memory": dataloading.pin_memory,
         "timeout": dataloading.timeout,
     }
     if dataloading.use_worker_init_fn:
-        kwargs["worker_init_fn"] = seed_worker
+        kwargs["worker_init_fn"] = EpochBatchSeeder() if train and dataloading.num_workers > 0 else seed_worker
     if dataloading.num_workers > 0:
         kwargs["persistent_workers"] = dataloading.effective_persistent_workers
         if dataloading.effective_prefetch_factor is not None:
@@ -655,7 +673,7 @@ def _build_train_loader(dataloading: DataloadingConfig, dataset) -> DataLoader:
         sampler=sampler,
         drop_last=dataloading.drop_last_train,
         collate_fn=collate_fn,
-        **_build_common_loader_kwargs(dataloading),
+        **_build_common_loader_kwargs(dataloading, train=True),
     )
 
 

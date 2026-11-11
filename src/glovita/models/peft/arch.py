@@ -90,7 +90,7 @@ class BlockLayout:
         return keys
 
     def sublayers(self, include_norms: bool) -> list[tuple[str, str]]:
-        """(key, path) of the sublayers adapted by the hook-based methods (SSF, DiffFit, RepAdapter, FacT)."""
+        """(key, path) of the sublayers adapted by the hook-based methods (SSF, DiffFit, FacT)."""
         out = [("norm1", self.norm1)] if include_norms else []
         out += self.attn_projections()
         if self.proj is not None:

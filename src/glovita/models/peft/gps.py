@@ -51,32 +51,40 @@ def maybe_apply_gps(
     train_loader,
     loss_fn,
     accelerator: Accelerator,
+    masks: Optional[Dict[str, torch.Tensor]] = None,
 ) -> None:
     """Select the GPS elements once before the main training loop starts.
 
     *model*, *optimizer* and *train_loader* may be Accelerate-prepared; the calibration batches are
     the first batches of *train_loader* itself (same collate function, sampler and batch size).
+    *masks*: the masks of a resumed run (``load_gps_masks``), applied without calibrating again.
     """
     base_model = accelerator.unwrap_model(model)
     gps_cfg = getattr(base_model, "gps_cfg", None)
     if gps_cfg is None or getattr(base_model, "_gps_done", False):
         return
 
-    calculate_gradient(
-        model=model,
-        batches=calibration_batches(train_loader, gps_cfg.calib_batches),
-        loss_fn=loss_fn,
-        device=accelerator.device,
-        autocast_ctx=accelerator.autocast,
-    )
-
     target_model = getattr(base_model, "model", base_model)
-    masks = build_train_masks_percell_topk(
-        model=target_model,
-        topk_per_row=int(gps_cfg.topk_per_row),
-        always_freeze=gps_cfg.always_freeze_name_substrings,
-        always_trainable=gps_cfg.keep_trainable_name_substrings,
-    )
+    if masks is None:
+        calculate_gradient(
+            model=model,
+            batches=calibration_batches(train_loader, gps_cfg.calib_batches),
+            loss_fn=loss_fn,
+            device=accelerator.device,
+            autocast_ctx=accelerator.autocast,
+        )
+        masks = build_train_masks_percell_topk(
+            model=target_model,
+            topk_per_row=int(gps_cfg.topk_per_row),
+            always_freeze=gps_cfg.always_freeze_name_substrings,
+            always_trainable=gps_cfg.keep_trainable_name_substrings,
+        )
+    else:
+        names = {name for name, _ in target_model.named_parameters()}
+        if set(masks) - names:
+            raise ValueError(f"GPS masks of the resumed run do not fit this model: {sorted(set(masks) - names)[:5]} ...")
+        if accelerator.is_main_process:
+            print("[GPS] Using the element selection of the resumed run.")
     base_model._gps_masks = masks
     device_masks = apply_gradient_masks_(target_model, masks, store_handles_list=base_model._gps_hook_handles)
     base_model.zero_grad(set_to_none=True)
@@ -88,6 +96,39 @@ def maybe_apply_gps(
         print(f"[GPS] Applied per-cell top-{gps_cfg.topk_per_row} gradient masking.")
 
 
+def gps_state_dict(model: torch.nn.Module, accelerator: Accelerator) -> Optional[dict]:
+    """The selected GPS elements, bit-packed for last.pt (None without GPS or before calibration)."""
+    base_model = accelerator.unwrap_model(model)
+    if getattr(base_model, "gps_cfg", None) is None or not getattr(base_model, "_gps_done", False):
+        return None
+    packed = {}
+    for name, mask in base_model._gps_masks.items():
+        flat = mask.detach().cpu().reshape(-1).bool()
+        if bool(flat.all()):
+            packed[name] = {"shape": tuple(mask.shape), "fill": 1}
+        elif not bool(flat.any()):
+            packed[name] = {"shape": tuple(mask.shape), "fill": 0}
+        else:
+            packed[name] = {"shape": tuple(mask.shape), "bits": torch.from_numpy(np.packbits(flat.numpy()))}
+    return packed
+
+
+def load_gps_masks(packed: Optional[dict]) -> Optional[Dict[str, torch.Tensor]]:
+    """Unpack ``gps_state_dict`` output into float32 CPU masks (as built by calibration)."""
+    if not packed:
+        return None
+    masks = {}
+    for name, entry in packed.items():
+        shape = tuple(entry["shape"])
+        if "fill" in entry:
+            masks[name] = torch.full(shape, float(entry["fill"]), dtype=torch.float32)
+        else:
+            n = int(np.prod(shape)) if shape else 1
+            bits = np.unpackbits(entry["bits"].numpy())[:n]
+            masks[name] = torch.from_numpy(bits.astype(np.float32)).reshape(shape)
+    return masks
+
+
 def calibration_batches(loader, num_batches: int) -> list:
     """The first *num_batches* batches of *loader* (any wrapping), without disturbing its iteration state.
 
@@ -96,6 +137,7 @@ def calibration_batches(loader, num_batches: int) -> list:
     registered as the active dataloader of the gradient state.
     """
     source = getattr(loader, "base_dataloader", loader)
+    had_workers = getattr(source, "_iterator", None) is not None
     batches = []
     iterator = iter(source)
     try:
@@ -106,6 +148,11 @@ def calibration_batches(loader, num_batches: int) -> list:
                 break
     finally:
         del iterator
+        # persistent workers started only for calibration would otherwise stay alive next to the training loader's
+        cached = getattr(source, "_iterator", None)
+        if not had_workers and cached is not None and hasattr(cached, "_shutdown_workers"):
+            cached._shutdown_workers()
+            source._iterator = None
     if not batches:
         raise RuntimeError("GPS: the training loader yielded no calibration batch.")
     return batches

@@ -1,12 +1,15 @@
+"""ImageNet policies. All except `timm_randaugment` (timm's PIL pipeline: 8-bit grayscale / RGB only) run as
+float tensor ops for any channel count and bit depth (see `two_dim.randaugment`)."""
 from __future__ import annotations
 
 import copy
 
 import torchvision.transforms as transforms
+import torchvision.transforms.v2 as T2
 from timm.data import create_transform
 
 from glovita.augmentation.policies.metadata import TrainPolicySpec
-from glovita.augmentation.policies.two_dim.normalization import ChannelAwareNormalize, EnsurePILImage
+from glovita.augmentation.policies.two_dim.normalization import ChannelAwareNormalize, EnsurePILImage, EnsureUnitTensor
 from glovita.augmentation.policies.two_dim.randaugment import ImageNetPolicy, RandAugment
 
 MEAN = (0.485, 0.456, 0.406)
@@ -19,12 +22,11 @@ def build_baseline_transform(
     mean: tuple[float, ...] = MEAN,
     std: tuple[float, ...] = STD,
 ):
-    return transforms.Compose(
+    return T2.Compose(
         [
-            EnsurePILImage("imagenet"),
-            transforms.RandomResizedCrop(image_size),
-            transforms.RandomHorizontalFlip(),
-            transforms.ToTensor(),
+            EnsureUnitTensor("imagenet"),
+            T2.RandomResizedCrop(image_size, antialias=True),
+            T2.RandomHorizontalFlip(),
             ChannelAwareNormalize(mean, std),
         ]
     )
@@ -36,13 +38,12 @@ def build_autoaugment_transform(
     mean: tuple[float, ...] = MEAN,
     std: tuple[float, ...] = STD,
 ):
-    return transforms.Compose(
+    return T2.Compose(
         [
-            EnsurePILImage("imagenet"),
-            transforms.RandomResizedCrop(image_size),
-            transforms.RandomHorizontalFlip(),
+            EnsureUnitTensor("imagenet"),
+            T2.RandomResizedCrop(image_size, antialias=True),
+            T2.RandomHorizontalFlip(),
             ImageNetPolicy(),
-            transforms.ToTensor(),
             ChannelAwareNormalize(mean, std),
         ]
     )
@@ -102,13 +103,12 @@ def build_train_transform(
     mean: tuple[float, ...] = MEAN,
     std: tuple[float, ...] = STD,
 ):
-    return transforms.Compose(
+    return T2.Compose(
         [
-            EnsurePILImage("imagenet"),
-            transforms.RandomResizedCrop(image_size),
-            transforms.RandomHorizontalFlip(),
+            EnsureUnitTensor("imagenet"),
+            T2.RandomResizedCrop(image_size, antialias=True),
+            T2.RandomHorizontalFlip(),
             RandAugment(),
-            transforms.ToTensor(),
             ChannelAwareNormalize(mean, std),
         ]
     )
@@ -123,12 +123,11 @@ def build_test_transform(
 ):
     # resize first (shorter side to image_size / 0.875 by default), like `default_224`
     resize_size = resize_size if resize_size is not None else int(round(image_size / 0.875))
-    return transforms.Compose(
+    return T2.Compose(
         [
-            EnsurePILImage("imagenet"),
-            transforms.Resize(resize_size),
-            transforms.CenterCrop(image_size),
-            transforms.ToTensor(),
+            EnsureUnitTensor("imagenet"),
+            T2.Resize(resize_size, antialias=True),
+            T2.CenterCrop(image_size),
             ChannelAwareNormalize(mean, std),
         ]
     )
@@ -141,14 +140,13 @@ def build_train_transform_224(
     mean: tuple[float, ...] = MEAN,
     std: tuple[float, ...] = STD,
 ):
-    return transforms.Compose(
+    return T2.Compose(
         [
-            EnsurePILImage("imagenet"),
-            transforms.Resize(resize_size),
-            transforms.RandomCrop(image_size),
-            transforms.RandomHorizontalFlip(),
+            EnsureUnitTensor("imagenet"),
+            T2.Resize(resize_size, antialias=True),
+            T2.RandomCrop(image_size),
+            T2.RandomHorizontalFlip(),
             RandAugment(),
-            transforms.ToTensor(),
             ChannelAwareNormalize(mean, std),
         ]
     )
@@ -161,12 +159,11 @@ def build_test_transform_224(
     mean: tuple[float, ...] = MEAN,
     std: tuple[float, ...] = STD,
 ):
-    return transforms.Compose(
+    return T2.Compose(
         [
-            EnsurePILImage("imagenet"),
-            transforms.Resize(resize_size),
-            transforms.CenterCrop(image_size),
-            transforms.ToTensor(),
+            EnsureUnitTensor("imagenet"),
+            T2.Resize(resize_size, antialias=True),
+            T2.CenterCrop(image_size),
             ChannelAwareNormalize(mean, std),
         ]
     )

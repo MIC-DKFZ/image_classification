@@ -1,6 +1,7 @@
 """CIFAR-10/100 policies.
 
-The native policies (`baseline`, `baseline_cutout`, `autoaugment`,
+All policies except `albumentations` run as float tensor ops (any channel count and bit depth, see
+`two_dim.randaugment`). The native policies (`baseline`, `baseline_cutout`, `autoaugment`,
 `randaugment`, `albumentations` and the `default` test policy) work at the
 native 32 px. When `image_size` differs from 32 (e.g. set by a pretrained
 encoder's preprocessing defaults), images are first resized to `image_size`
@@ -10,11 +11,11 @@ and test inputs keep matching sizes.
 from __future__ import annotations
 
 import albumentations as A
-import torchvision.transforms as transforms
+import torchvision.transforms.v2 as transforms
 
 from glovita.augmentation.policies.metadata import TrainPolicySpec
 from glovita.augmentation.policies.two_dim.defaults import albumentations_pipeline
-from glovita.augmentation.policies.two_dim.normalization import ChannelAwareNormalize, EnsurePILImage
+from glovita.augmentation.policies.two_dim.normalization import ChannelAwareNormalize, EnsureUnitTensor
 from glovita.augmentation.policies.two_dim.randaugment import CIFAR10Policy, Cutout, RandAugment
 
 MEAN = (0.4914, 0.4822, 0.4465)
@@ -24,7 +25,7 @@ NATIVE_PADDING = 4
 
 
 def _upscale(image_size: int) -> list:
-    return [] if image_size == NATIVE_SIZE else [transforms.Resize((image_size, image_size))]
+    return [] if image_size == NATIVE_SIZE else [transforms.Resize((image_size, image_size), antialias=True)]
 
 
 def _padding(image_size: int) -> int:
@@ -43,11 +44,10 @@ def build_baseline_transform(
 ):
     return transforms.Compose(
         [
-            EnsurePILImage("cifar"),
+            EnsureUnitTensor("cifar"),
             *_upscale(image_size),
             transforms.RandomCrop(image_size, padding=_padding(image_size)),
             transforms.RandomHorizontalFlip(),
-            transforms.ToTensor(),
             ChannelAwareNormalize(mean, std),
         ]
     )
@@ -62,12 +62,11 @@ def build_baseline_cutout_transform(
 ):
     return transforms.Compose(
         [
-            EnsurePILImage("cifar"),
+            EnsureUnitTensor("cifar"),
             *_upscale(image_size),
             transforms.RandomCrop(image_size, padding=_padding(image_size)),
             transforms.RandomHorizontalFlip(),
             Cutout(size=_cutout_size(cutout_size, image_size)),
-            transforms.ToTensor(),
             ChannelAwareNormalize(mean, std),
         ]
     )
@@ -82,13 +81,12 @@ def build_autoaugment_transform(
 ):
     return transforms.Compose(
         [
-            EnsurePILImage("cifar"),
+            EnsureUnitTensor("cifar"),
             *_upscale(image_size),
             transforms.RandomCrop(image_size, padding=_padding(image_size)),
             transforms.RandomHorizontalFlip(),
             CIFAR10Policy(),
             Cutout(size=_cutout_size(cutout_size, image_size)),
-            transforms.ToTensor(),
             ChannelAwareNormalize(mean, std),
         ]
     )
@@ -103,13 +101,12 @@ def build_train_transform(
 ):
     return transforms.Compose(
         [
-            EnsurePILImage("cifar"),
+            EnsureUnitTensor("cifar"),
             *_upscale(image_size),
             transforms.RandomCrop(image_size, padding=_padding(image_size)),
             transforms.RandomHorizontalFlip(),
             RandAugment(),
             Cutout(size=_cutout_size(cutout_size, image_size)),
-            transforms.ToTensor(),
             ChannelAwareNormalize(mean, std),
         ]
     )
@@ -153,9 +150,8 @@ def build_test_transform(
 ):
     return transforms.Compose(
         [
-            EnsurePILImage("cifar"),
+            EnsureUnitTensor("cifar"),
             *_upscale(image_size),
-            transforms.ToTensor(),
             ChannelAwareNormalize(mean, std),
         ]
     )
@@ -169,11 +165,10 @@ def build_train_transform_dino(
 ):
     return transforms.Compose(
         [
-            EnsurePILImage("cifar"),
-            transforms.Resize((image_size, image_size)),
+            EnsureUnitTensor("cifar"),
+            transforms.Resize((image_size, image_size), antialias=True),
             transforms.RandomHorizontalFlip(),
             RandAugment(),
-            transforms.ToTensor(),
             ChannelAwareNormalize(mean, std),
         ]
     )
@@ -187,9 +182,8 @@ def build_test_transform_dino(
 ):
     return transforms.Compose(
         [
-            EnsurePILImage("cifar"),
-            transforms.Resize((image_size, image_size)),
-            transforms.ToTensor(),
+            EnsureUnitTensor("cifar"),
+            transforms.Resize((image_size, image_size), antialias=True),
             ChannelAwareNormalize(mean, std),
         ]
     )

@@ -91,8 +91,66 @@ class ChannelAwareNormalize:
         return f"{type(self).__name__}(mean={self.mean}, std={self.std})"
 
 
+def to_unit_tensor(image, policy_name: str = "this policy") -> torch.Tensor:
+    """PIL images, HW/HWC arrays and HW/CHW tensors of any channel count -> float32 CHW tensor in [0, 1].
+
+    Scale as `to_unit_float`: uint8 / 255, other unsigned integers / their dtype maximum, bool as 0/1; float and
+    signed integer images are on the 8-bit scale 0..255 (glovita's native loading with intensity "dtype" or
+    "minmax", which keeps 16-bit precision as float) and must lie in it.
+    """
+    from PIL import Image
+
+    if isinstance(image, Image.Image):
+        if image.mode in ("P", "PA", "CMYK", "YCbCr", "LAB", "HSV"):
+            image = image.convert("RGBA" if "A" in image.mode or "transparency" in image.info else "RGB")
+        array = np.array(image)
+        if image.mode.startswith("I;16"):
+            array = array.astype(np.uint16)
+        tensor = torch.from_numpy(np.ascontiguousarray(array if array.ndim == 2 else np.moveaxis(array, -1, 0)))
+    elif isinstance(image, torch.Tensor):
+        tensor = image.detach().cpu()
+    else:
+        array = np.asarray(image)
+        array = np.array(array if array.ndim == 2 else np.moveaxis(array, -1, 0), copy=True)
+        tensor = torch.from_numpy(array)
+    if tensor.ndim == 2:
+        tensor = tensor[None]
+    if tensor.ndim != 3:
+        raise ValueError(f"Augmentation policy {policy_name!r} expects an HW/HWC array or a CHW tensor, got shape {tuple(tensor.shape)}.")
+    if tensor.dtype == torch.bool:
+        return tensor.float()
+    if tensor.dtype == torch.uint8:
+        return tensor.float() / 255.0
+    if not tensor.is_floating_point() and not tensor.is_signed():  # uint16 / uint32 / uint64
+        maximum = float(torch.iinfo(tensor.dtype).max)
+        return (tensor.to(torch.float64) / maximum).float()
+    tensor = tensor.float()
+    if tensor.numel():
+        low, high = float(tensor.min()), float(tensor.max())
+        if low < 0 or high > 255:
+            raise ValueError(
+                f"Augmentation policy {policy_name!r} expects float / signed images on the 0..255 scale, got values in "
+                f"[{low}, {high}]. Load images with intensity='dtype' or 'minmax', or use an albumentations-based "
+                "policy (default_2d_1 .. default_2d_5)."
+            )
+    return tensor / 255.0
+
+
+class EnsureUnitTensor:
+    """First step of the tensor policies (RandAugment, AutoAugment, CIFAR and ImageNet policies): see `to_unit_tensor`."""
+
+    def __init__(self, policy_name: str = "this policy") -> None:
+        self.policy_name = policy_name
+
+    def __call__(self, image) -> torch.Tensor:
+        return to_unit_tensor(image, self.policy_name)
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}({self.policy_name!r})"
+
+
 class EnsurePILImage:
-    """First step of the PIL-based policies (RandAugment, CIFAR, ImageNet policies).
+    """First step of timm's PIL-based `timm_randaugment` policy.
 
     PIL images pass through. 1- or 3-channel HW/HWC arrays and CHW tensors with
     values in [0, 255] (glovita's native loading with intensity "dtype" or

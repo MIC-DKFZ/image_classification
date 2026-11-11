@@ -163,8 +163,8 @@ token can also carry information from elsewhere in the patch, so token maps show
 the encoder holds the evidence, which is usually but not necessarily where it saw it.
 
 Token relevance needs the images, an instance adapter for the bag file (see below; it
-loads the encoder once for token and input relevance), the encoder checkpoint stored in the
-bag file (`checkpoint` attribute) and preferably a GPU (PRIMUS-X at 192³ on an RTX 3090: about
+loads the encoder once for token and input relevance), the encoder described in the bag
+file (`encoder_config` / `encoder_weights`, older files: `checkpoint`) and preferably a GPU (PRIMUS-X at 192³ on an RTX 3090: about
 1.5 s per patch including the volume read, i.e. 1-3 minutes per case). By default only
 the figure cases get token maps (`--token_cases all` for every case).
 
@@ -184,15 +184,28 @@ reproduce the feature extraction of the bag files. The adapter is chosen by the 
 `extractor` attribute (written by the extractors; older files are recognised from their
 attributes); bags of other extractors get instance relevances, faithfulness, masks and
 figures, but no token or input relevance until an adapter is registered in
-`INSTANCE_ADAPTERS`. Input relevance is implemented for 3D images.
+`INSTANCE_ADAPTERS` (an entry `name:*` matches every `name:<suffix>`).
 
-- 3D patch bags of `glovita_extract_bags` (nnFoundation): the patch is cropped from all
-  image channels and padded as in the extraction, the feature is the token mean.
+- 3D patch bags of `glovita_extract_bags` with any of its encoders (nnFoundation,
+  `residual_encoder`, `primus`; extractor `glovita_extract_bags` or
+  `glovita_extract_bags:<encoder_type>`): the encoder is rebuilt from the bag file's
+  `encoder_config` and `encoder_weights` exactly as the extraction built it (older
+  nnFoundation files: from `checkpoint`), the patch is cropped from all image channels and
+  padded as in the extraction, and the feature is the mean of the output tokens (PRIMUS)
+  or of the last-stage feature map (ResEnc), so token relevance works for all of them.
+  Encoders extracted without weights (random) cannot be rebuilt identically: the
+  `input_feature_cosine_min` column shows it.
 - 2D slice bags of `glovita_extract_slice_bags` (Curia): the slice is taken in the
   extraction's orientation and converted to HU (`zscore_mean`/`zscore_std` of
   `cases.csv`), then resized, clipped and z-scored per slice as in the extraction; the
   z-score denominator is held constant (LN-rule) and relevance is measured relative to the
   slice mean, so the map lies on the original slice grid.
+- 2D tile bags (extractor `tiles`; whole-slide images or other 2D images): any glovita
+  image encoder described by the `tile_*` attributes (see Whole-Slide Images). Tiles are
+  read at their pyramid level, resized and normalised inside the explained function;
+  relevance is measured relative to the pixel value that normalises to 0
+  (`255 × tile_mean`), and the map lies on the level-0 grid downsampled to at most
+  4096 × 4096 pixels (never finer than the read level). No token relevance.
 
 Per case the table holds `input_feature_cosine_min` (re-encoded vs stored features),
 `input_assigned_fraction` and `_median` (share of the instance relevance that reaches the
@@ -238,8 +251,27 @@ tile corners, and the slides in `<data_root_dir>/<images_dir>/<case><suffix>`. M
 (e.g. tissue or tumour annotations rasterised as `.png` at a lower resolution, or a
 pyramidal `.tif`) are scaled to the slide; without the slide, a mask is taken to be on
 the level-0 grid. Figures draw the tile relevances on a pyramid level of at most
-2048 × 2048 pixels. Token and input relevance need an instance adapter for the tile
-encoder (none is registered yet).
+2048 × 2048 pixels.
+
+Input relevance (`--input_relevance`) re-encodes the tiles; the bag file then describes
+the tile encoder in these attributes (or glovita_explain gets them as `--tile_*` options,
+which replace the file's, e.g. for bags converted from CLAM or TRIDENT):
+
+| attribute | option | meaning |
+|---|---|---|
+| `extractor = "tiles"` | (implied by `--tile_encoder`) | selects the tile adapter |
+| `tile_encoder` | `--tile_encoder` | glovita encoder config as JSON (like `model.encoder`, e.g. `{"encoder_type": "timm", "type": "vit_small_patch16_224"}`), or a path to a JSON file |
+| `tile_encoder_weights` | `--tile_encoder_weights` | optional state dict of the encoder (or a glovita run checkpoint: its `encoder.` keys) |
+| `tile_read_level` | `--tile_read_level` | pyramid level the tiles were read at (default 0); `instance_size` stays in level-0 pixels |
+| `tile_size` | `--tile_size` | encoder input size after resizing the read tile (default: no resize) |
+| `tile_mean`, `tile_std` | `--tile_mean`, `--tile_std` | normalisation of [0, 1] intensities (default ImageNet) |
+| `tile_feature` | `--tile_feature` | stored feature from `forward_features`: `auto` (pooled output as is; tokens: CLS if the encoder has prefix tokens, else their mean), `pooled`, `cls`, `mean`, `patch_mean` |
+| `tile_pad_value` | | value of pixels outside the slide (default 0, as OpenSlide pads) |
+
+Tiles are read with OpenSlide or TiffSlide (`pip install -e .[explain]` installs
+TiffSlide); with tifffile alone the tile's pyramid level is read whole once per case.
+`input_feature_cosine_min` near 1 confirms that the re-encoded tiles match the stored
+features (it is lower if the extraction's reading or preprocessing differed).
 
 `relevance/<case>.npz` holds the relevance of every method per instance, the boxes and,
 with tokens, `token_relevance`, `token_instances` and `token_size` (input relevance: see

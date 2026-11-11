@@ -661,3 +661,59 @@ def test_encoder_default_tags_survive_and_chestxray14_policy(tmp_path: Path):
     kwargs = _resolve_augmentation_kwargs(cfg, tagged)
     assert kwargs["image_size"] is tagged["image_size"] and kwargs["mean"] is tagged["mean"]
     assert kwargs["resize_size"] == 9
+
+
+def _anisotropic_3d_dataset(root: Path, dataset_json: dict, case_spacing=None):
+    (root / "images").mkdir(parents=True)
+    for c in ("a", "b", "c"):
+        meta = {"spacing": case_spacing} if case_spacing is not None else None
+        Blosc2IO.save(np.zeros((1, 8, 16, 16), np.float32), str(root / "images" / f"{c}.b2nd"), metadata=meta)
+    (root / "labels.json").write_text(json.dumps({"a": 0, "b": 1, "c": 0}))
+    (root / "dataset.json").write_text(json.dumps({"num_classes": 2, "subtask": "multiclass", **dataset_json}))
+    (root / "splits.json").write_text(json.dumps({"train": ["a", "b"], "val": ["c"]}))
+    return Generic3dDatasetConfig(
+        data_root_dir=root,
+        augmentation={"train_policy": "default_nnunet", "test_policy": "shared_default_3d", "patch_size": (8, 16, 16)},
+    )
+
+
+def _train_rotation_axes(cfg):
+    from glovita.datasets.factory import _build_transforms
+
+    train, _ = _build_transforms(cfg, None)
+    spatial = [t for t in train.transform.transforms if type(t).__name__ == "SpatialTransform"]
+    if not spatial:
+        spatial = [t.transform for t in train.transform.transforms if type(getattr(t, "transform", None)).__name__ == "SpatialTransform"]
+    rotation = spatial[0].rotation
+    if isinstance(rotation, tuple):  # a plain angle range: every axis
+        return (0, 1, 2)
+    return tuple(d for d in range(3) if rotation(dim=d) != 0.0)
+
+
+@pytest.mark.parametrize("dataset_json, case_spacing", [
+    ({"spacing": [3.0, 0.7, 0.7]}, None),
+    ({"spacing": "per case, see cases.csv", "median_spacing": [3.0, 0.7, 0.7]}, None),
+    ({"spacing": "per case"}, [3.0, 0.7, 0.7]),  # median of the per-case metadata
+])
+def test_generic_3d_spacing_reaches_the_train_policy(tmp_path: Path, dataset_json, case_spacing):
+    from glovita.datasets.factory import resolve_augmentation_config
+    from glovita.datasets.generic_3d_dataset import dataset_spacing
+
+    dataset_spacing.cache_clear()
+    cfg = _anisotropic_3d_dataset(tmp_path, dataset_json, case_spacing)
+    assert tuple(resolve_augmentation_config(cfg)["kwargs"]["spacing"]) == (3.0, 0.7, 0.7)
+    assert _train_rotation_axes(cfg) == (0,)  # rotate in-plane only (around the low-resolution axis)
+    build_dataloaders(cfg, LOADING)  # the test policy ignores the spacing default without warnings or errors
+
+    # an explicit train_kwargs spacing wins
+    explicit = cfg.model_copy(update={"augmentation": cfg.augmentation.model_copy(update={"train_kwargs": {"spacing": [1.0, 1.0, 1.0]}})})
+    assert _train_rotation_axes(explicit) == (0, 1, 2)
+
+
+def test_generic_3d_without_spacing_keeps_patch_rule(tmp_path: Path):
+    from glovita.datasets.factory import resolve_augmentation_config
+    from glovita.datasets.generic_3d_dataset import dataset_spacing
+
+    dataset_spacing.cache_clear()
+    cfg = _anisotropic_3d_dataset(tmp_path, {})
+    assert "spacing" not in resolve_augmentation_config(cfg)["kwargs"]

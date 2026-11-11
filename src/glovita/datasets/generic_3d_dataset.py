@@ -1,4 +1,6 @@
+import functools
 import json
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -10,6 +12,57 @@ from glovita.datasets.splits import load_split_file
 
 # kept for existing imports: one fold of a split file, see glovita.datasets.splits
 load_split = load_split_file
+
+# per-case metadata read to estimate the median spacing when dataset.json has no numeric one
+MAX_SPACING_CASES = 200
+
+
+def _spacing3(value):
+    if isinstance(value, (list, tuple)) and len(value) == 3:
+        try:
+            spacing = tuple(float(v) for v in value)
+        except (TypeError, ValueError):
+            return None
+        if all(v > 0 for v in spacing):
+            return spacing
+    return None
+
+
+@functools.lru_cache(maxsize=32)
+def dataset_spacing(root, images_dir: str = "images") -> tuple[float, float, float] | None:
+    """Voxel spacing of a generic 3D dataset in the volumes' spatial axis order, for anisotropy-aware augmentation.
+
+    Read from dataset.json: ``median_spacing``, else ``spacing`` (both a list of three numbers in array axis order,
+    e.g. (z, y, x) for (C, z, y, x) volumes). Without a numeric value (e.g. per-case spacings), the median of the
+    ``spacing`` entries in the per-case .b2nd metadata (up to MAX_SPACING_CASES cases, evenly spread) is used.
+    None when no spacing is known: the 3D policies then judge anisotropy from patch_size.
+    """
+    root = Path(root)
+    dataset_json = root / "dataset.json"
+    meta = json.loads(dataset_json.read_text()) if dataset_json.exists() else {}
+    for key in ("median_spacing", "spacing"):
+        spacing = _spacing3(meta.get(key))
+        if spacing is not None:
+            return spacing
+    files = sorted((root / images_dir).glob("*.b2nd")) if (root / images_dir).is_dir() else []
+    if not files:
+        return None
+    step = max(1, len(files) // MAX_SPACING_CASES)
+    spacings = []
+    for path in files[::step][:MAX_SPACING_CASES]:
+        try:
+            _, case_meta = Blosc2IO.load(str(path), mode="r")
+        except Exception:  # noqa: BLE001 - unreadable metadata: no spacing from this case
+            continue
+        spacing = _spacing3(case_meta.get("spacing"))
+        if spacing is not None:
+            spacings.append(spacing)
+    if not spacings:
+        return None
+    median = tuple(round(float(v), 4) for v in np.median(np.asarray(spacings), axis=0))
+    if len(spacings) < len(files[::step][:MAX_SPACING_CASES]):
+        warnings.warn(f"{root}: only {len(spacings)} sampled cases have a spacing in their metadata; median {median}.")
+    return median
 
 
 class Generic3DDataset(Dataset):

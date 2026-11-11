@@ -8,6 +8,7 @@ from typing import List, Literal, Optional
 import torch
 from pydantic import BaseModel, Field
 
+from glovita.training.checkpoint_io import load_run_checkpoint
 from glovita.configs.cli import parse_cli
 from glovita.configs.data import DataConfig
 from glovita.configs.dataloading import DataloadingConfig
@@ -342,7 +343,7 @@ def run_inference(config: InferConfig) -> None:
 
     runs = []
     for ckpt_path in ckpt_paths:
-        state = torch.load(ckpt_path, map_location="cpu", mmap=True)
+        state = load_run_checkpoint(ckpt_path, mmap=True)
         run_config = _load_run_config(ckpt_path)
         finished = state.get("epoch") is None or int(state["epoch"]) + 1 >= run_config.training.epochs
         if not finished and not config.include_incomplete and config.checkpoint == "last":

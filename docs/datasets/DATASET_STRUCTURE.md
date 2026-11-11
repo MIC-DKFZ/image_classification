@@ -95,7 +95,9 @@ For preprocessed 3D volumes there is also:
 
 - `dataset="generic_3d_dataset"`
 
-It reads `num_classes` and `subtask` from a `dataset.json`,
+It reads `num_classes` and `subtask` from a `dataset.json` (plus, optionally,
+`median_spacing` or a numeric `spacing` in the volumes' spatial axis order,
+which the 3D train policies use for anisotropy-aware augmentation),
 labels from `labels.json` (one-hot / integer for multiclass, multi-hot for
 multilabel), and accepts a single split or a list of per-fold splits in
 `splits.json`. Volumes are returned as float32 whatever their stored dtype; a

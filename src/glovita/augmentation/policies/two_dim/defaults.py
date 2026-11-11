@@ -3,11 +3,11 @@ from __future__ import annotations
 import albumentations as A
 import cv2
 import numpy as np
-import torchvision.transforms as transforms
+import torchvision.transforms.v2 as T2
 
 from glovita.augmentation.policies.adapters import AlbumentationsTransformAdapter
 from glovita.augmentation.policies.metadata import TrainPolicySpec
-from glovita.augmentation.policies.two_dim.normalization import ChannelAwareNormalize, EnsurePILImage
+from glovita.augmentation.policies.two_dim.normalization import ChannelAwareNormalize, EnsureUnitTensor
 from glovita.augmentation.policies.two_dim.randaugment import Cutout, RandAugment
 
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
@@ -211,16 +211,15 @@ def build_randaugment_train_transform(
     mean: tuple[float, ...] = IMAGENET_MEAN,
     std: tuple[float, ...] = IMAGENET_STD,
 ):
-    # PIL-based (RandAugment): 8-bit grayscale or RGB images only (see EnsurePILImage).
-    return transforms.Compose(
+    # tensor ops: any channel count and bit depth (see two_dim.randaugment and EnsureUnitTensor)
+    return T2.Compose(
         [
-            EnsurePILImage("default_2d_randaugment"),
-            transforms.Resize(resize_size),
-            transforms.RandomCrop(image_size),
-            transforms.RandomHorizontalFlip(),
+            EnsureUnitTensor("default_2d_randaugment"),
+            T2.Resize(resize_size, antialias=True),
+            T2.RandomCrop(image_size),
+            T2.RandomHorizontalFlip(),
             RandAugment(),
             Cutout(size=cutout_size),
-            transforms.ToTensor(),
             ChannelAwareNormalize(mean, std),
         ]
     )

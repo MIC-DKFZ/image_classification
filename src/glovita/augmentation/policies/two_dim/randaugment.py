@@ -1,26 +1,153 @@
-## the code is adapted from https://github.com/jizongFox/pytorch-randaugment/blob/master/randaugment/randaugment.py
+"""RandAugment and AutoAugment (ImageNet, CIFAR-10, SVHN policies) as float tensor ops.
+
+Adapted from https://github.com/jizongFox/pytorch-randaugment (PIL ops) to tensors, so the policies take
+grayscale, RGB and multi-channel images of any bit depth. Every op works on float32 (..., C, H, W) tensors in
+[0, 1] (see `EnsureUnitTensor` in `two_dim.normalization` for the conversion from PIL images, arrays and
+tensors) and keeps full float precision, e.g. of 16-bit data. Op magnitudes, probabilities and the random
+draws (python `random` / numpy) are those of the PIL implementation; the ops follow PIL's definitions:
+
+- shearX/Y (bilinear; PIL used bicubic, which torch has no tensor affine for), translateX/Y (nearest),
+  rotate (nearest, gray fill) as affine maps with PIL's centres;
+- brightness, contrast, sharpness, color: blends with PIL's degenerate images (black; mean luma; 3x3 smooth
+  filter with borders kept; luma gray). Luma uses ITU-R 601 weights for RGB; contrast uses the mean over all
+  channels for other channel counts, and color (saturation, an RGB concept) leaves non-RGB images unchanged;
+- posterize / solarize on the 8-bit scale (x * 255), so 8-bit inputs match PIL; posterize to 8 bits is the
+  identity;
+- autocontrast: per-channel min-max stretch; equalize: PIL's per-channel 256-bin lookup table, interpolated
+  between bins so values between the 8-bit levels keep their precision;
+- invert: 1 - x; cutout: a square of the fill colour.
+
+Fill colours are given on the 0..255 scale (RGB) and fitted to the channel count like normalisation
+statistics (one value per channel, else their mean for every channel).
+"""
+import math
 import random
 
 import numpy as np
-from PIL import Image, ImageEnhance, ImageOps
+import torch
+import torch.nn.functional as F
+from torchvision.transforms import InterpolationMode
+from torchvision.transforms.v2 import functional as TF
+
+from glovita.augmentation.policies.two_dim.normalization import fit_stats_to_channels, to_unit_tensor
+
+_LUMA = (0.299, 0.587, 0.114)  # PIL's convert("L") weights (ITU-R 601-2)
+_SMOOTH = torch.tensor([[1.0, 1.0, 1.0], [1.0, 5.0, 1.0], [1.0, 1.0, 1.0]]) / 13.0  # PIL ImageFilter.SMOOTH
 
 
-def fill_for_mode(img, fillcolor):
-    """Adapt an RGB fill colour to the PIL image mode (grayscale fills use the RGB mean)."""
-    bands = len(img.getbands())
-    values = tuple(int(v) for v in (fillcolor if isinstance(fillcolor, (tuple, list)) else (fillcolor,)))
-    if bands == 1:
-        return int(round(sum(values) / len(values)))
-    if len(values) >= bands:
-        return values[:bands]
-    return values + (255,) * (bands - len(values))  # e.g. opaque alpha for RGBA
+def _as_tensor(img) -> torch.Tensor:
+    """Float [0, 1] tensors pass; anything else (PIL images, arrays, integer tensors) is converted."""
+    if isinstance(img, torch.Tensor) and img.is_floating_point():
+        return img
+    return to_unit_tensor(img)
+
+
+def _fill(fillcolor, channels: int) -> list[float]:
+    values = fillcolor if isinstance(fillcolor, (tuple, list)) else (fillcolor,)
+    return [v / 255.0 for v in fit_stats_to_channels(values, channels)]
+
+
+def _blend(degenerate: torch.Tensor, img: torch.Tensor, factor: float) -> torch.Tensor:
+    return (degenerate + factor * (img - degenerate)).clamp_(0.0, 1.0)
+
+
+def _luma(img: torch.Tensor) -> torch.Tensor:
+    weights = torch.tensor(_LUMA, dtype=img.dtype, device=img.device).view(3, 1, 1)
+    return (img * weights).sum(dim=-3, keepdim=True)
+
+
+def shear(img: torch.Tensor, magnitude: float, axis: int, fillcolor) -> torch.Tensor:
+    angle = math.degrees(math.atan(magnitude))
+    shear_xy = [angle, 0.0] if axis == 0 else [0.0, angle]
+    return TF.affine(img, angle=0.0, translate=[0, 0], scale=1.0, shear=shear_xy, interpolation=InterpolationMode.BILINEAR,
+                     fill=_fill(fillcolor, img.shape[-3]), center=[0, 0]).clamp_(0.0, 1.0)
+
+
+def translate(img: torch.Tensor, pixels: float, axis: int, fillcolor) -> torch.Tensor:
+    offset = [int(round(pixels)), 0] if axis == 0 else [0, int(round(pixels))]
+    return TF.affine(img, angle=0.0, translate=offset, scale=1.0, shear=[0.0, 0.0], interpolation=InterpolationMode.NEAREST,
+                     fill=_fill(fillcolor, img.shape[-3]))
+
+
+def rotate(img: torch.Tensor, degrees: float, fill=128) -> torch.Tensor:
+    return TF.rotate(img, float(degrees), interpolation=InterpolationMode.NEAREST, fill=_fill(fill, img.shape[-3]))
+
+
+def brightness(img: torch.Tensor, factor: float) -> torch.Tensor:
+    return _blend(torch.zeros_like(img), img, factor)
+
+
+def contrast(img: torch.Tensor, factor: float) -> torch.Tensor:
+    gray = _luma(img) if img.shape[-3] == 3 else img
+    return _blend(gray.mean(dim=(-3, -2, -1), keepdim=True).expand_as(img), img, factor)
+
+
+def color(img: torch.Tensor, factor: float) -> torch.Tensor:
+    if img.shape[-3] != 3:
+        return img  # saturation is defined for RGB only
+    return _blend(_luma(img).expand_as(img), img, factor)
+
+
+def sharpness(img: torch.Tensor, factor: float) -> torch.Tensor:
+    if img.shape[-2] <= 2 or img.shape[-1] <= 2:
+        return img
+    shape = img.shape
+    flat = img.reshape(-1, 1, shape[-2], shape[-1])
+    smooth = F.conv2d(flat, _SMOOTH.to(img).view(1, 1, 3, 3))
+    degenerate = flat.clone()
+    degenerate[..., 1:-1, 1:-1] = smooth  # PIL keeps the border pixels
+    return _blend(degenerate.reshape(shape), img, factor)
+
+
+def posterize(img: torch.Tensor, bits: int) -> torch.Tensor:
+    bits = int(bits)
+    if bits >= 8:
+        return img
+    step = 2 ** (8 - bits)
+    return torch.floor(img * 255.0 / step + 1e-4) * step / 255.0
+
+
+def solarize(img: torch.Tensor, threshold: float) -> torch.Tensor:
+    return torch.where(img * 255.0 + 1e-4 >= threshold, 1.0 - img, img)
+
+
+def autocontrast(img: torch.Tensor) -> torch.Tensor:
+    low = img.amin(dim=(-2, -1), keepdim=True)
+    high = img.amax(dim=(-2, -1), keepdim=True)
+    span = high - low
+    return torch.where(span > 0, (img - low) / span.clamp_min(1e-12), img)
+
+
+def equalize(img: torch.Tensor) -> torch.Tensor:
+    """PIL's histogram equalization per channel, with the lookup table interpolated between the 8-bit levels."""
+    shape = img.shape
+    flat = img.reshape(-1, shape[-2] * shape[-1])
+    values = flat * 255.0
+    index = torch.floor(values + 1e-4).clamp_(0, 255).long()
+    frac = (values - index).clamp_(0.0, 1.0)
+    out = torch.empty_like(flat)
+    for row in range(flat.shape[0]):
+        hist = torch.bincount(index[row], minlength=256)
+        nonzero = hist[hist > 0]
+        step = int((nonzero.sum() - nonzero[-1]).item()) // 255 if len(nonzero) > 1 else 0
+        if step == 0:
+            out[row] = flat[row]
+            continue
+        before = torch.cumsum(hist, 0) - hist  # pixels below each level
+        lut = torch.clamp((step // 2 + before) // step, max=255).to(flat.dtype)
+        lut_next = torch.cat([lut[1:], lut[-1:]])
+        out[row] = (lut[index[row]] + frac[row] * (lut_next[index[row]] - lut[index[row]])) / 255.0
+    return out.reshape(shape)
+
+
+def invert(img: torch.Tensor) -> torch.Tensor:
+    return 1.0 - img
 
 
 class Cutout:
-    """Cut a `size` x `size` square at a random position and fill it with a constant colour.
+    """Cut a `size` x `size` square at a random position and fill it with a constant colour (0..255 RGB scale).
 
-    Works on any PIL mode (RGB, RGBA, grayscale "L"); a size of 1 cuts a small
-    square instead of failing, a size of 0 disables the cutout.
+    Any channel count; a size of 1 cuts a small square instead of failing, a size of 0 disables the cutout.
     """
 
     def __init__(self, size=16, fillcolor=(125, 122, 113)) -> None:
@@ -36,13 +163,17 @@ class Cutout:
         right, lower = min(img_width, x + half), min(img_height, y + half)
         return left, upper, max(right, left + 1), max(lower, upper + 1)
 
-    def __call__(self, pil_img):
-        pil_img = pil_img.copy()
+    def __call__(self, img):
+        img = _as_tensor(img).clone()
         if int(self.size) <= 0:
-            return pil_img
-        box = self._cutout_box(*pil_img.size, self.size)
-        pil_img.paste(fill_for_mode(pil_img, self.fillcolor), box)
-        return pil_img
+            return img
+        left, upper, right, lower = self._cutout_box(img.shape[-1], img.shape[-2], self.size)
+        fill = torch.tensor(_fill(self.fillcolor, img.shape[-3]), dtype=img.dtype).view(-1, 1, 1)
+        img[..., upper:lower, left:right] = fill
+        return img
+
+    def __repr__(self):
+        return f"{type(self).__name__}(size={self.size}, fillcolor={self.fillcolor})"
 
 
 class ImageNetPolicy(object):
@@ -54,9 +185,9 @@ class ImageNetPolicy(object):
 
     Example as a PyTorch Transform:
     >>> transform=transforms.Compose([
-    >>>     transforms.Resize(256),
+    >>>     EnsureUnitTensor(), transforms.v2.Resize(256),
     >>>     ImageNetPolicy(),
-    >>>     transforms.ToTensor()])
+    >>>     ChannelAwareNormalize(mean, std)])
     """
 
     def __init__(self, fillcolor=(128, 128, 128)):
@@ -110,9 +241,9 @@ class CIFAR10PolicyAll(object):
 
     Example as a PyTorch Transform:
     >>> transform=transforms.Compose([
-    >>>     transforms.Resize(256),
+    >>>     EnsureUnitTensor(), transforms.v2.Resize(256),
     >>>     CIFAR10Policy(),
-    >>>     transforms.ToTensor()])
+    >>>     ChannelAwareNormalize(mean, std)])
     """
 
     def __init__(self, fillcolor=(128, 128, 128)):
@@ -231,9 +362,9 @@ class CIFAR10Policy(object):
 
     Example as a PyTorch Transform:
     >>> transform=transforms.Compose([
-    >>>     transforms.Resize(256),
+    >>>     EnsureUnitTensor(), transforms.v2.Resize(256),
     >>>     CIFAR10Policy(),
-    >>>     transforms.ToTensor()])
+    >>>     ChannelAwareNormalize(mean, std)])
     """
 
     def __init__(self, fillcolor=(128, 128, 128)):
@@ -287,9 +418,9 @@ class SVHNPolicy(object):
 
     Example as a PyTorch Transform:
     >>> transform=transforms.Compose([
-    >>>     transforms.Resize(256),
+    >>>     EnsureUnitTensor(), transforms.v2.Resize(256),
     >>>     SVHNPolicy(),
-    >>>     transforms.ToTensor()])
+    >>>     ChannelAwareNormalize(mean, std)])
     """
 
     def __init__(self, fillcolor=(128, 128, 128)):
@@ -362,55 +493,25 @@ class SubPolicy(object):
             "cutout": np.round(np.linspace(0, 20, 10), 0).astype(int),
         }
 
-        # from https://stackoverflow.com/questions/5252170/specify-image-filling-color-when-rotating-in-python-with-pil-and-setting-expand
-        def rotate_with_fill(img, magnitude):
-            rot = img.convert("RGBA").rotate(magnitude)
-            return Image.composite(rot, Image.new("RGBA", rot.size, (128,) * 4), rot).convert(img.mode)
-
         func = {
-            "shearx": lambda img, magnitude: img.transform(
-                img.size,
-                Image.AFFINE,
-                (1, magnitude * random.choice([-1, 1]), 0, 0, 1, 0),
-                Image.BICUBIC,
-                fillcolor=fill_for_mode(img, fillcolor),
+            "shearx": lambda img, magnitude: shear(img, magnitude * random.choice([-1, 1]), 0, fillcolor),
+            "sheary": lambda img, magnitude: shear(img, magnitude * random.choice([-1, 1]), 1, fillcolor),
+            "translatex": lambda img, magnitude: translate(
+                img, magnitude * img.shape[-1] * random.choice([-1, 1]), 0, fillcolor
             ),
-            "sheary": lambda img, magnitude: img.transform(
-                img.size,
-                Image.AFFINE,
-                (1, 0, 0, magnitude * random.choice([-1, 1]), 1, 0),
-                Image.BICUBIC,
-                fillcolor=fill_for_mode(img, fillcolor),
+            "translatey": lambda img, magnitude: translate(
+                img, magnitude * img.shape[-2] * random.choice([-1, 1]), 1, fillcolor
             ),
-            "translatex": lambda img, magnitude: img.transform(
-                img.size,
-                Image.AFFINE,
-                (1, 0, magnitude * img.size[0] * random.choice([-1, 1]), 0, 1, 0),
-                fillcolor=fill_for_mode(img, fillcolor),
-            ),
-            "translatey": lambda img, magnitude: img.transform(
-                img.size,
-                Image.AFFINE,
-                (1, 0, 0, 0, 1, magnitude * img.size[1] * random.choice([-1, 1])),
-                fillcolor=fill_for_mode(img, fillcolor),
-            ),
-            "rotate": lambda img, magnitude: rotate_with_fill(img, magnitude),
-            # "rotate": lambda img, magnitude: img.rotate(magnitude * random.choice([-1, 1])),
-            "color": lambda img, magnitude: ImageEnhance.Color(img).enhance(1 + magnitude * random.choice([-1, 1])),
-            "posterize": lambda img, magnitude: ImageOps.posterize(img, magnitude),
-            "solarize": lambda img, magnitude: ImageOps.solarize(img, magnitude),
-            "contrast": lambda img, magnitude: ImageEnhance.Contrast(img).enhance(
-                1 + magnitude * random.choice([-1, 1])
-            ),
-            "sharpness": lambda img, magnitude: ImageEnhance.Sharpness(img).enhance(
-                1 + magnitude * random.choice([-1, 1])
-            ),
-            "brightness": lambda img, magnitude: ImageEnhance.Brightness(img).enhance(
-                1 + magnitude * random.choice([-1, 1])
-            ),
-            "autocontrast": lambda img, magnitude: ImageOps.autocontrast(img),
-            "equalize": lambda img, magnitude: ImageOps.equalize(img),
-            "invert": lambda img, magnitude: ImageOps.invert(img),
+            "rotate": lambda img, magnitude: rotate(img, magnitude),
+            "color": lambda img, magnitude: color(img, 1 + magnitude * random.choice([-1, 1])),
+            "posterize": lambda img, magnitude: posterize(img, magnitude),
+            "solarize": lambda img, magnitude: solarize(img, magnitude),
+            "contrast": lambda img, magnitude: contrast(img, 1 + magnitude * random.choice([-1, 1])),
+            "sharpness": lambda img, magnitude: sharpness(img, 1 + magnitude * random.choice([-1, 1])),
+            "brightness": lambda img, magnitude: brightness(img, 1 + magnitude * random.choice([-1, 1])),
+            "autocontrast": lambda img, magnitude: autocontrast(img),
+            "equalize": lambda img, magnitude: equalize(img),
+            "invert": lambda img, magnitude: invert(img),
             "cutout": lambda img, magnitude: Cutout(magnitude)(img),
         }
 
@@ -424,6 +525,7 @@ class SubPolicy(object):
         self.magnitude2 = ranges[operation2.lower()][magnitude_idx2]
 
     def __call__(self, img):
+        img = _as_tensor(img)
         if random.random() < self.p1:
             img = self.operation1(img, self.magnitude1)
         if random.random() < self.p2:

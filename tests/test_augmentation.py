@@ -281,7 +281,7 @@ def test_cifar_native_size_unchanged_without_encoder():
 def test_imagenet_default_448_resizes_before_center_crop():
     _, test = R.build_transforms("imagenet", "randaugment_448", "default_448")
     resize = test.transforms[1]
-    assert type(resize).__name__ == "Resize" and resize.size == 512
+    assert type(resize).__name__ == "Resize" and list(np.atleast_1d(resize.size)) == [512]
     image = Image.fromarray(np.full((375, 500, 3), 200, dtype=np.uint8))
     out = test(image)
     assert out.shape == (3, 448, 448)
@@ -517,7 +517,8 @@ def test_cutout_any_mode_and_size(mode, size):
     image = Image.new(mode, (20, 20))
     _seed(0)
     out = Cutout(size)(image)
-    assert out.size == (20, 20) and out.mode == mode
+    assert out.shape == (len(mode), 20, 20) and out.dtype == torch.float32
+    assert (out != 0).any() == (size > 0)
 
 
 def test_randaugment_on_grayscale():
@@ -525,7 +526,9 @@ def test_randaugment_on_grayscale():
     policy = RandAugment()
     for seed in range(50):
         _seed(seed)
-        assert policy(image).mode == "L"
+        out = policy(image)
+        assert out.shape == (1, 90, 120) and out.dtype == torch.float32
+        assert torch.isfinite(out).all() and out.min() >= 0 and out.max() <= 1
 
 
 def test_chestxray14_policy_is_anatomically_plausible():
@@ -548,30 +551,129 @@ def test_policy_kwargs_parse_from_cli_as_json():
     assert AugmentationConfig.model_validate_json(config.model_dump_json()) == config
 
 
-@pytest.mark.parametrize(
-    "dataset,train_policy,test_policy",
-    [
-        ("cifar10", "randaugment", "default"),
-        ("cifar10", "autoaugment", "default"),
-        ("imagenet", "timm_randaugment", "default_448"),
-        ("imagenet", "randaugment_224", "default_224"),
-        ("generic_image_dataset", "default_2d_randaugment", "shared_default_2d"),
-    ],
-)
-def test_pil_policies_take_native_arrays_or_fail_clearly(dataset, train_policy, test_policy):
-    """Native loading (channels="native") hands float32 HWC arrays on the 0..255 scale to the policies."""
+TENSOR_POLICIES = [
+    ("cifar10", "randaugment", "default"),
+    ("cifar10", "autoaugment", "default"),
+    ("cifar10", "baseline_cutout", "default"),
+    ("imagenet", "autoaugment", "default_224"),
+    ("imagenet", "randaugment_224", "default_224"),
+    ("generic_image_dataset", "default_2d_randaugment", "shared_default_2d"),
+]
+
+
+def _policy_inputs(size):
+    rng = np.random.default_rng(0)
+    return {
+        "uint8_rgb": (Image.fromarray(rng.integers(0, 256, (*size, 3), dtype=np.uint8)), 3),
+        "uint8_gray": (rng.integers(0, 256, size, dtype=np.uint8), 1),
+        "uint16_1ch": (rng.integers(0, 65536, size, dtype=np.uint16), 1),
+        "float_6ch": (rng.uniform(0, 255, (*size, 6)).astype(np.float32), 6),  # native loading, 0..255 scale
+        "tensor_2ch": (torch.rand(2, *size) * 255, 2),
+    }
+
+
+@pytest.mark.parametrize("dataset,train_policy,test_policy", TENSOR_POLICIES)
+def test_tensor_policies_take_any_channels_and_bit_depth(dataset, train_policy, test_policy):
     kwargs = {} if dataset.startswith("cifar") else {"image_size": 32}
     train, test = R.build_transforms(dataset, train_policy, test_policy, **kwargs)
     size = (32, 32) if dataset.startswith("cifar") else (40, 48)
+    for name, (image, channels) in _policy_inputs(size).items():
+        for seed in range(8):
+            _seed(seed)
+            for out in (train(image), test(image)):
+                assert out.dtype == torch.float32 and out.shape == (channels, 32, 32), (train_policy, name)
+                assert torch.isfinite(out).all(), (train_policy, name)
+    with pytest.raises(ValueError, match="0..255 scale"):
+        train(np.random.default_rng(0).uniform(0, 4000, (*size, 1)).astype(np.float32))
+
+
+def test_timm_randaugment_stays_8bit_gray_or_rgb():
+    train, test = R.build_transforms("imagenet", "timm_randaugment", "default_448", image_size=32)
     rng = np.random.default_rng(0)
     for channels in (1, 3):
-        image = rng.uniform(0, 255, (*size, channels)).astype(np.float32)
         _seed(0)
-        assert train(image).shape[0] == test(image).shape[0] == channels
+        assert train(rng.uniform(0, 255, (40, 48, channels)).astype(np.float32)).shape[0] == channels
     with pytest.raises(ValueError, match="albumentations-based"):
-        train(rng.uniform(0, 255, (*size, 5)).astype(np.float32))
+        train(rng.uniform(0, 255, (40, 48, 5)).astype(np.float32))
     with pytest.raises(ValueError, match="8-bit"):
-        train(rng.uniform(0, 4000, (*size, 1)).astype(np.float32))
+        train(rng.uniform(0, 4000, (40, 48, 1)).astype(np.float32))
+
+
+def _ops():
+    from glovita.augmentation.policies.two_dim import randaugment as RA
+
+    return {
+        "shearx": lambda x: RA.shear(x, 0.3, 0, (128, 128, 128)),
+        "sheary": lambda x: RA.shear(x, -0.2, 1, (128, 128, 128)),
+        "translatex": lambda x: RA.translate(x, 5.4, 0, (128, 128, 128)),
+        "translatey": lambda x: RA.translate(x, -3, 1, (128, 128, 128)),
+        "rotate": lambda x: RA.rotate(x, 20),
+        "brightness": lambda x: RA.brightness(x, 1.6),
+        "contrast": lambda x: RA.contrast(x, 0.4),
+        "color": lambda x: RA.color(x, 1.8),
+        "sharpness": lambda x: RA.sharpness(x, 1.9),
+        "posterize": lambda x: RA.posterize(x, 4),
+        "solarize": lambda x: RA.solarize(x, 128),
+        "autocontrast": RA.autocontrast,
+        "equalize": RA.equalize,
+        "invert": RA.invert,
+        "cutout": lambda x: RA.Cutout(6)(x),
+    }
+
+
+@pytest.mark.parametrize("channels", [1, 3, 6])
+@pytest.mark.parametrize("op", sorted(_ops()))
+def test_every_op_on_any_channel_count(op, channels):
+    x = torch.rand(channels, 17, 23)
+    _seed(0)
+    out = _ops()[op](x)
+    assert out.shape == x.shape and out.dtype == torch.float32
+    assert torch.isfinite(out).all() and out.min() >= 0 and out.max() <= 1, op
+
+
+def test_point_ops_match_pil_on_8bit():
+    from PIL import ImageEnhance, ImageOps
+
+    from glovita.augmentation.policies.two_dim import randaugment as RA
+
+    rng = np.random.default_rng(1)
+    rgb = Image.fromarray(rng.integers(20, 236, (30, 40, 3), dtype=np.uint8))
+    gray = Image.fromarray(rng.integers(0, 256, (30, 40), dtype=np.uint8))
+
+    def tensor(img):
+        return RA._as_tensor(img)
+
+    cases = [
+        (rgb, lambda t: RA.invert(t), ImageOps.invert, 0),
+        (rgb, lambda t: RA.solarize(t, 128), lambda i: ImageOps.solarize(i, 128), 0),
+        (gray, lambda t: RA.solarize(t, 77), lambda i: ImageOps.solarize(i, 77), 0),
+        (rgb, lambda t: RA.posterize(t, 4), lambda i: ImageOps.posterize(i, 4), 0),
+        (gray, lambda t: RA.posterize(t, 5), lambda i: ImageOps.posterize(i, 5), 0),
+        (rgb, RA.autocontrast, ImageOps.autocontrast, 1),
+        (rgb, RA.equalize, ImageOps.equalize, 0),
+        (gray, RA.equalize, ImageOps.equalize, 0),
+        (rgb, lambda t: RA.brightness(t, 1.3), lambda i: ImageEnhance.Brightness(i).enhance(1.3), 1),
+        (rgb, lambda t: RA.contrast(t, 0.5), lambda i: ImageEnhance.Contrast(i).enhance(0.5), 1),
+        (gray, lambda t: RA.contrast(t, 1.5), lambda i: ImageEnhance.Contrast(i).enhance(1.5), 1),
+        # PIL rounds its luma / smoothed image to integers and truncates the blend
+        (rgb, lambda t: RA.color(t, 0.3), lambda i: ImageEnhance.Color(i).enhance(0.3), 1.5),
+        (rgb, lambda t: RA.sharpness(t, 1.7), lambda i: ImageEnhance.Sharpness(i).enhance(1.7), 1.5),
+    ]
+    for image, ours, pil, tolerance in cases:
+        expected = tensor(pil(image)) * 255
+        got = ours(tensor(image)) * 255
+        assert (got - expected).abs().max() <= tolerance + 1e-3, (pil, float((got - expected).abs().max()))
+
+
+def test_ops_keep_16bit_precision_and_skip_color_for_non_rgb():
+    from glovita.augmentation.policies.two_dim import randaugment as RA
+
+    ramp = RA._as_tensor(np.arange(0, 65536, 16, dtype=np.uint16).reshape(64, 64))
+    for op in (RA.invert, RA.autocontrast, RA.equalize, lambda t: RA.brightness(t, 0.8), lambda t: RA.solarize(t, 200)):
+        assert op(ramp).unique().numel() > 256
+    six = torch.rand(6, 10, 12)
+    assert torch.equal(RA.color(six, 0.1), six)
+    assert torch.equal(RA.color(six[:1], 0.1), six[:1])
 
 
 def test_curia_defaults_without_input_channels():

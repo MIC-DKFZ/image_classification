@@ -180,6 +180,8 @@ def resolve_run_dir(config: RootConfig, fold: str | None, group: str) -> tuple[P
         return run_dir, None, False
     epoch = torch.load(checkpoint, map_location="cpu", mmap=True, weights_only=False).get("epoch")
     finished = epoch is not None and int(epoch) + 1 >= config.training.epochs
+    if finished and config.training.val_steps_per_epoch is not None and not (run_dir / "final_val_metrics.json").exists():
+        finished = False  # interrupted during the final full validation: resume runs only that
     return run_dir, checkpoint, finished
 
 
@@ -208,6 +210,7 @@ def run_fold(config: RootConfig, fold: str | None, group: str) -> None:
             default_tracking_uri=config.default_mlflow_tracking_uri,
             group=effective_group,
             extra_tags=extra_tags,
+            resume=config.training.resume is not False,
         )
     else:
         logger = NullLogger()

@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal, Optional, Union
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class TrainingConfig(BaseModel):
@@ -55,6 +55,12 @@ class TrainingConfig(BaseModel):
         ),
     )
     ddp_find_unused_parameters: bool = Field(default=False, description="Allow DDP to handle parameters that receive no gradient in a step.")
+
+    @model_validator(mode="after")
+    def resume_needs_checkpoints(self) -> "TrainingConfig":
+        if self.resume is not False and not self.enable_checkpointing:
+            raise ValueError("training.resume needs training.enable_checkpointing (it continues from checkpoints/last.pt).")
+        return self
 
     @field_validator("gradient_clip_val")
     @classmethod

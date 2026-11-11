@@ -47,7 +47,7 @@ wandb = ["wandb>=0.15.8"]
 mlflow = ["mlflow>=2.14.0"]
 # glovita_explain readers: NIfTI masks/images; whole-slide images additionally need openslide-python
 # (with the OpenSlide library) or tiffslide, else tifffile reads whole pyramid levels
-explain = ["nibabel>=5.0.0", "tifffile>=2023.1.23"]
+explain = ["nibabel>=5.0.0", "tifffile>=2023.1.23", "tiffslide>=2.0"]
 # dataset preprocessing scripts (glovita.datasets.preprocessing_scripts)
 preprocessing = ["SimpleITK>=2.2.0", "psutil>=5.9.0", "nnunetv2>=2.5"]
 

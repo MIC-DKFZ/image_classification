@@ -34,7 +34,14 @@ class DataloadingConfig(BaseModel):
         ),
     )
     shuffle_eval: bool = Field(default=False, description="Shuffle validation/test data. Usually left disabled.")
-    use_worker_init_fn: bool = Field(default=True, description="Use the repo worker seeding function for reproducible workers.")
+    use_worker_init_fn: bool = Field(
+        default=True,
+        description=(
+            "Use the repo worker seeding: training workers reseed before every batch from the run's data seed, the epoch "
+            "and the batch's sample indices (reproducible for any num_workers, and exact on training.resume also with "
+            "persistent workers); evaluation workers are seeded once."
+        ),
+    )
 
     @property
     def effective_eval_batch_size(self) -> int:

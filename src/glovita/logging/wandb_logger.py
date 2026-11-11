@@ -21,6 +21,7 @@ class WandbLogger(ExperimentLogger):
         default_project: str,
         group: str,
         extra_tags: list[str] | None = None,
+        resume_id: str | None = None,
     ) -> None:
         try:
             import wandb
@@ -43,7 +44,14 @@ class WandbLogger(ExperimentLogger):
         init_kwargs["tags"] = list(init_kwargs["tags"] or [])
         if extra_tags:
             init_kwargs["tags"].extend(extra_tags)
-        self._wandb.init(**init_kwargs)
+        if resume_id is not None:
+            # continue the interrupted run (same run id) instead of starting a new one
+            init_kwargs.update(id=resume_id, resume="allow")
+        self._run = self._wandb.init(**init_kwargs)
+
+    @property
+    def run_id(self) -> str | None:
+        return getattr(self._run, "id", None)
 
     def log_config(self, payload: Mapping[str, Any]) -> None:
         self._wandb.config.update(make_json_safe(dict(payload)), allow_val_change=True)

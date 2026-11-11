@@ -28,6 +28,7 @@ from pydantic import BaseModel, Field, model_validator
 from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
 
+from glovita.training.checkpoint_io import load_weights_file
 from glovita.configs.cli import parse_cli
 from glovita.configs.model import PrimusEncoderConfig, ResidualEncoderConfig, nnFoundationEncoderConfig
 from glovita.datasets.blosc2io import Blosc2IO
@@ -232,7 +233,7 @@ def shard_case_ids(config, all_case_ids) -> list[str]:
 
 
 def _encoder_state_dict(path: Path) -> dict:
-    state = torch.load(path, map_location="cpu")
+    state = load_weights_file(path)
     if isinstance(state, dict) and isinstance(state.get("model"), dict):  # glovita run checkpoint
         from glovita.cli.infer import _strip_compile_prefix
 
@@ -313,7 +314,8 @@ def extract(config: ExtractBagsConfig) -> None:
     )
     nnfoundation = isinstance(config.encoder, nnFoundationEncoderConfig) and config.encoder_weights is None
     meta = {
-        # selects the instance adapter of glovita_explain (token / input relevance); it rebuilds nnFoundation encoders only
+        # selects the instance adapter of glovita_explain (token / input relevance), which rebuilds the encoder from
+        # encoder_config / encoder_weights (so encoders without weights, i.e. random ones, cannot be reproduced)
         "extractor": "glovita_extract_bags" if nnfoundation else f"glovita_extract_bags:{config.encoder.encoder_type}",
         "encoder_config": json.loads(config.encoder.model_dump_json()),
         "encoder_weights": None if config.encoder_weights is None else str(config.encoder_weights),

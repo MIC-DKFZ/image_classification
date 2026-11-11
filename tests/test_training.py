@@ -89,15 +89,15 @@ def make_trainer(tmp_path, kind="multiclass", num_classes=3, task_kw=None, train
 
 
 def run(tmp_path, kind="multiclass", num_classes=3, task_kw=None, train_kw=None, model=None, dataset=None,
-        batch_size=4, lr=0.1, scheduler_cfg=None, resume_from=None, seed=0):
+        batch_size=4, lr=0.1, scheduler_cfg=None, resume_from=None, seed=0, loader_kw=None):
     torch.manual_seed(seed)
     trainer, logger = make_trainer(tmp_path, kind, num_classes, task_kw, train_kw)
     dataset = dataset or make_data(kind, num_classes)
     out_dim = 1 if kind in ("regression", "binary") else num_classes
     model = model or Tiny(dout=out_dim)
-    optimizer = torch.optim.SGD(model.parameters(), lr=lr)
+    optimizer = torch.optim.SGD([p for p in model.parameters() if p.requires_grad], lr=lr)
     scheduler = build_scheduler(optimizer, scheduler_cfg, trainer.cfg.epochs) if scheduler_cfg else None
-    train_loader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
+    train_loader = DataLoader(dataset, batch_size=batch_size, shuffle=True, **(loader_kw or {}))
     val_loader = DataLoader(dataset, batch_size=batch_size)
     model = trainer.fit(model, optimizer, scheduler, train_loader, val_loader, resume_from=resume_from)
     return trainer, logger, model
@@ -347,6 +347,39 @@ def test_muon_hybrid(monkeypatch):
     opt.step()
     scheduler.step()
     opt.load_state_dict(opt.state_dict())
+
+
+@pytest.mark.skipif(not hasattr(torch.optim, "Muon"), reason="torch.optim.Muon needs torch >= 2.9")
+def test_real_muon_hybrid_trains_and_resumes(tmp_path, monkeypatch):
+    """The Muon/AdamW hybrid with the real torch.optim.Muon: groups, LR schedule, steps, and an exact resume."""
+    model = _vit_model()
+    opt = build_optimizer(model, OptimizerConfig(name="Muon", lr=0.02))
+    muon, adamw = opt.optimizers
+    assert isinstance(muon, torch.optim.Muon) and isinstance(adamw, torch.optim.AdamW)
+    assert all(p.ndim == 2 for g in muon.param_groups for p in g["params"])
+    before = _names(model)["model.blocks.0.attn.qkv.weight"].detach().clone()
+    model(torch.randn(2, 3, 32, 32)).sum().backward()
+    opt.step()
+    assert not torch.equal(before, _names(model)["model.blocks.0.attn.qkv.weight"])
+
+    def run_muon(path, resume_from=None):
+        torch.manual_seed(0)
+        model = _vit_model()
+        opt = build_optimizer(model, OptimizerConfig(name="Muon", lr=0.02))
+        scheduler = build_scheduler(opt, OptimizerConfig(name="Muon", lr=0.02, warmup_epochs=1), 3)
+        data = TensorDataset(torch.randn(8, 3, 32, 32, generator=torch.Generator().manual_seed(1)), torch.arange(8) % 5)
+        trainer = Trainer(TrainingConfig(epochs=3, precision="no"), TaskConfig(), data_cfg("multiclass", 5), path, RecLogger())
+        return trainer.fit(model, opt, scheduler, DataLoader(data, batch_size=4, shuffle=True), DataLoader(data, batch_size=4),
+                           resume_from=resume_from)
+
+    full = run_muon(tmp_path / "full")
+    original = _interrupt_at(monkeypatch, 1)
+    with pytest.raises(KeyboardInterrupt):
+        run_muon(tmp_path / "resumed")
+    monkeypatch.setattr(Trainer, "_train_epoch", original)
+    resumed = run_muon(tmp_path / "resumed", resume_from=tmp_path / "resumed" / "checkpoints" / "last.pt")
+    for a, b in zip(full.state_dict().values(), resumed.state_dict().values()):
+        assert torch.equal(a, b)
 
 
 # ---------------------------------------------------------------------------
@@ -700,6 +733,229 @@ def test_resume_continues_exactly(tmp_path, monkeypatch):
     resumed = json.loads((tmp_path / "resumed" / "metrics.json").read_text())
     assert full == resumed
     assert logger_resumed.values("epoch")[0] == 2
+
+
+class NoisyData(torch.utils.data.Dataset):
+    """Synthetic data with per-sample random augmentation from torch, numpy and python RNGs."""
+
+    def __init__(self, n=24, d=4):
+        g = torch.Generator().manual_seed(0)
+        self.x = torch.randn(n, d, generator=g)
+        self.labels = torch.randint(0, 3, (n,), generator=g)
+
+    def __len__(self):
+        return len(self.x)
+
+    def __getitem__(self, i):
+        jitter = 0.1 * torch.randn(self.x.shape[1]) + float(np.random.rand()) - random.random()
+        return self.x[i] + jitter, self.labels[i]
+
+
+def _interrupt_at(monkeypatch, epoch_to_fail):
+    original = Trainer._train_epoch
+
+    def interrupted(self, model, optimizer, loader, epoch):
+        if epoch == epoch_to_fail:
+            raise KeyboardInterrupt
+        return original(self, model, optimizer, loader, epoch)
+
+    monkeypatch.setattr(Trainer, "_train_epoch", interrupted)
+    return original
+
+
+def _full_and_resumed(tmp_path, monkeypatch, make_model=lambda: None, epochs=4, fail_at=2, before_resume=None, **kw):
+    random.seed(0)
+    np.random.seed(0)
+    _, _, model_full = run(tmp_path / "full", train_kw={"epochs": epochs}, model=make_model(), **kw)
+    original = _interrupt_at(monkeypatch, fail_at)
+    random.seed(0)
+    np.random.seed(0)
+    with pytest.raises(KeyboardInterrupt):
+        run(tmp_path / "resumed", train_kw={"epochs": epochs}, model=make_model(), **kw)
+    monkeypatch.setattr(Trainer, "_train_epoch", original)
+    if before_resume is not None:
+        before_resume()
+    random.seed(123)
+    np.random.seed(123)
+    last = tmp_path / "resumed" / "checkpoints" / "last.pt"
+    _, _, model_resumed = run(tmp_path / "resumed", train_kw={"epochs": epochs}, model=make_model(), resume_from=last,
+                              **{**kw, "seed": 99})
+    for (name, a), b in zip(model_full.state_dict().items(), model_resumed.state_dict().values()):
+        assert torch.equal(a, b), name
+    full = json.loads((tmp_path / "full" / "metrics.json").read_text())
+    assert full == json.loads((tmp_path / "resumed" / "metrics.json").read_text())
+    return model_full, model_resumed
+
+
+@pytest.mark.parametrize("persistent", [True, False])
+def test_resume_exact_with_augmenting_workers(tmp_path, monkeypatch, persistent):
+    from glovita.datasets.utils import EpochBatchSeeder
+
+    def loader_kw():
+        return {"num_workers": 2, "persistent_workers": persistent, "worker_init_fn": EpochBatchSeeder()}
+
+    # a fresh seeder per loader, as build_dataloaders creates one per training loader
+    kw = dict(dataset=NoisyData(), task_kw={"mixup": True}, lr=0.1)
+    random.seed(0)
+    np.random.seed(0)
+    _, _, model_full = run(tmp_path / "full", train_kw={"epochs": 3}, loader_kw=loader_kw(), **kw)
+    original = _interrupt_at(monkeypatch, 1)
+    random.seed(0)
+    np.random.seed(0)
+    with pytest.raises(KeyboardInterrupt):
+        run(tmp_path / "resumed", train_kw={"epochs": 3}, loader_kw=loader_kw(), **kw)
+    monkeypatch.setattr(Trainer, "_train_epoch", original)
+    torch.manual_seed(5)
+    _, _, model_resumed = run(tmp_path / "resumed", train_kw={"epochs": 3}, loader_kw=loader_kw(), seed=77,
+                              resume_from=tmp_path / "resumed" / "checkpoints" / "last.pt", **kw)
+    for a, b in zip(model_full.state_dict().values(), model_resumed.state_dict().values()):
+        assert torch.equal(a, b)
+    assert json.loads((tmp_path / "full" / "metrics.json").read_text()) == json.loads(
+        (tmp_path / "resumed" / "metrics.json").read_text()
+    )
+
+
+def test_epoch_batch_seeder_is_independent_of_worker_count():
+    from glovita.datasets.utils import EpochBatchSeeder
+
+    def batches(num_workers, epoch, data_seed=7):
+        seeder = EpochBatchSeeder()
+        seeder.set_data_seed(data_seed)
+        seeder.set_epoch(epoch)
+        loader = DataLoader(NoisyData(), batch_size=4, num_workers=num_workers, worker_init_fn=seeder)
+        return [x for x, _ in loader]
+
+    one, three = batches(1, 0), batches(3, 0)
+    assert all(torch.equal(a, b) for a, b in zip(one, three))
+    assert not torch.equal(batches(1, 1)[0], one[0])  # other epoch, other augmentation
+    assert not torch.equal(batches(1, 0, data_seed=8)[0], one[0])
+
+
+def _vit(method, **peft_kw):
+    from tests.test_peft import build, peft_config
+    from glovita.models.peft.registry import apply_peft
+
+    model, _ = build("timm_vit")
+    return apply_peft(model, peft_config(method, **peft_kw))
+
+
+def _image_data(n=16):
+    g = torch.Generator().manual_seed(0)
+    return TensorDataset(torch.randn(n, 3, 32, 32, generator=g), torch.randint(0, 3, (n,), generator=g))
+
+
+def test_resume_gps_reuses_masks_without_recalibrating(tmp_path, monkeypatch):
+    import glovita.models.peft.gps as gps
+
+    def no_calibration():
+        def fail(**_):
+            raise AssertionError("GPS calibrated again on resume")
+        monkeypatch.setattr(gps, "calculate_gradient", fail)
+
+    _, resumed = _full_and_resumed(
+        tmp_path, monkeypatch, make_model=lambda: _vit("gps", gps_topk_per_row=2), epochs=3, fail_at=1,
+        before_resume=no_calibration, dataset=_image_data(), lr=0.05,
+    )
+    state = torch.load(tmp_path / "resumed" / "checkpoints" / "last.pt", weights_only=False)
+    masks = gps.load_gps_masks(state["peft_state"]["gps"])
+    assert set(masks) == set(resumed._gps_masks)
+    assert all(torch.equal(masks[n], resumed._gps_masks[n]) for n in masks)
+
+
+def test_resume_adalora_continues_rank_allocation(tmp_path, monkeypatch):
+    seen = {}
+
+    def inspect():  # last.pt at the interruption: after epoch 2 of 4 (step 8 of 16), inside the allocation phase
+        state = torch.load(tmp_path / "resumed" / "checkpoints" / "last.pt", weights_only=False)["peft_state"]["adalora"]
+        seen.update(step=state["step"], stats=len(state["exp_avg_ipt"]))
+
+    make = lambda: _vit("adalora", adalora_deltaT=1)  # noqa: E731
+    _, resumed = _full_and_resumed(tmp_path, monkeypatch, make_model=make, epochs=4, fail_at=2, before_resume=inspect,
+                                   dataset=_image_data(), lr=0.05)
+    assert seen["step"] == 8 and seen["stats"] > 0
+    assert resumed._adalora_step == 16
+
+
+def test_resume_runs_missing_final_validation(tmp_path, monkeypatch):
+    run(tmp_path, train_kw={"epochs": 2, "val_steps_per_epoch": 1})
+    final = tmp_path / "final_val_metrics.json"
+    expected = json.loads(final.read_text())
+    history = (tmp_path / "metrics.json").read_text()
+    final.unlink()
+
+    train_cli = _patch_cli(monkeypatch)
+    config = _root_config(tmp_path, epochs=2, val_steps_per_epoch=1, resume=tmp_path)
+    assert train_cli.resolve_run_dir(config, "0", "g")[2] is False  # not finished without the final validation
+
+    run(tmp_path, train_kw={"epochs": 2, "val_steps_per_epoch": 1}, resume_from=tmp_path / "checkpoints" / "last.pt")
+    assert json.loads(final.read_text()) == expected
+    assert (tmp_path / "metrics.json").read_text() == history
+    assert train_cli.resolve_run_dir(config, "0", "g")[2] is True
+
+
+def test_resume_needs_checkpointing():
+    with pytest.raises(ValueError, match="enable_checkpointing"):
+        TrainingConfig(resume=True, enable_checkpointing=False)
+
+
+def test_logger_resume_continues_the_same_run(tmp_path, monkeypatch):
+    import sys
+    import types
+
+    from glovita.configs.logging import WandbLoggerConfig
+    from glovita.logging.factory import build_logger
+
+    calls = []
+
+    def init(**kwargs):
+        calls.append(kwargs)
+        return types.SimpleNamespace(id=kwargs.get("id", f"run{len(calls)}"))
+
+    monkeypatch.setitem(sys.modules, "wandb", types.SimpleNamespace(init=init, finish=lambda: None))
+    kw = dict(log_dir=tmp_path, default_experiment_name="p", group="g")
+    assert build_logger(WandbLoggerConfig(), **kw).run_id == "run1"
+    assert "id" not in calls[0]
+    assert build_logger(WandbLoggerConfig(), resume=True, **kw).run_id == "run1"
+    assert calls[1]["id"] == "run1" and calls[1]["resume"] == "allow"
+    assert build_logger(WandbLoggerConfig(), **kw).run_id == "run3"  # without resume: a new run
+
+
+@pytest.mark.parametrize("backend", ["mlflow", "wandb"])
+def test_cli_resume_continues_the_logger_run(tmp_path, monkeypatch, backend):
+    """Real MLflow (file store) / W&B (offline) runs: an interrupted and resumed fold logs into one run."""
+    pytest.importorskip(backend)
+    train_cli = _patch_cli(monkeypatch)
+    monkeypatch.setenv("WANDB_MODE", "offline")
+    monkeypatch.setenv("WANDB_SILENT", "true")
+    monkeypatch.setenv("WANDB_DIR", str(tmp_path / "wandb"))
+    logger = {"backend": backend, "group": "g"}
+    if backend == "mlflow":
+        logger["tracking_uri"] = (tmp_path / "mlruns").as_uri()
+    else:
+        logger["offline"] = True
+
+    def config():
+        return _root_config(tmp_path, seed=0, epochs=3, resume=True).model_copy(update={"logger": logger})
+
+    config_cls = type(_root_config(tmp_path))
+    original = _interrupt_at(monkeypatch, 1)
+    with pytest.raises(KeyboardInterrupt):
+        train_cli.main(config_cls.model_validate(config().model_dump()))
+    monkeypatch.setattr(Trainer, "_train_epoch", original)
+    run_dir = tmp_path / "generic_3d_dataset" / "g" / "0"
+    first_id = json.loads((run_dir / "logger_run.json").read_text())["id"]
+    train_cli.main(config_cls.model_validate(config().model_dump()))
+    assert json.loads((run_dir / "logger_run.json").read_text())["id"] == first_id
+    assert torch.load(run_dir / "checkpoints" / "last.pt", weights_only=False)["epoch"] == 2
+
+    if backend == "mlflow":
+        import mlflow
+
+        client = mlflow.tracking.MlflowClient(tracking_uri=logger["tracking_uri"])
+        runs = client.search_runs([e.experiment_id for e in client.search_experiments()])
+        assert [r.info.run_id for r in runs] == [first_id]
+        steps = sorted(m.step for m in client.get_metric_history(first_id, "train_loss"))
+        assert steps == [0, 1, 2]
 
 
 def test_only_last_and_best_checkpoints_by_default(tmp_path):

@@ -47,8 +47,9 @@ from glovita.augmentation.mixup import mixup_criterion, mixup_data, mixup_target
 from glovita.metrics.balanced_accuracy import BalancedAccuracy
 from glovita.metrics.binary import BinaryAsTwoClass
 from glovita.metrics.conf_mat import ConfusionMatrix, MultilabelConfusionMatrix
-from glovita.models.peft.gps import maybe_apply_gps
-from glovita.models.peft.adalora import maybe_setup_adalora
+from glovita.datasets.utils import find_batch_seeder
+from glovita.models.peft.gps import gps_state_dict, load_gps_masks, maybe_apply_gps
+from glovita.models.peft.adalora import adalora_state_dict, load_adalora_state, maybe_setup_adalora
 from glovita.configs.data import DataConfig
 from glovita.configs.task import TaskConfig, check_metrics_for_task, is_single_logit_binary
 from glovita.configs.training import TrainingConfig
@@ -271,8 +272,14 @@ class Trainer:
         """Train *model* and return the trained model.
 
         ``resume_from``: a last.pt written by this trainer; training continues after its epoch with the saved model,
-        optimizer, scheduler, grad-scaler, best-metric and RNG states.
+        optimizer, scheduler, grad-scaler, best-metric, RNG / data-seed and PEFT (GPS masks, AdaLoRA allocator) states.
         """
+        resume_state = None
+        if resume_from is not None:
+            resume_state = torch.load(Path(resume_from), map_location="cpu", weights_only=False)
+            missing = [key for key in ("model", "optimizer", "epoch") if key not in resume_state]
+            if missing:
+                raise ValueError(f"{resume_from} cannot be resumed from: it has no {', '.join(missing)}.")
         if self.task.class_weights == "balanced" or self.task.pos_weight == "balanced":
             self.criterion = self._build_criterion(train_loader.dataset)
         self.criterion = self.criterion.to(self.accelerator.device)
@@ -302,13 +309,21 @@ class Trainer:
             self._val_max_batches = self.cfg.val_steps_per_epoch
         self._scheduler = scheduler
         self._train_loader = train_loader
+        # worker randomness per (data seed, epoch, batch) and shuffling per (sampler seed, epoch), so a resumed run
+        # (which restores both seeds from last.pt) continues exactly; the sampler seed is the same on every process
+        seeder = find_batch_seeder(train_loader)
+        if seeder is not None:
+            seeder.set_data_seed(int(torch.randint(0, 2**62, ()).item()))
+        self._sampler_seed = broadcast_object_list([int(torch.randint(0, 2**62, ()).item())], from_process=0)[0]
 
+        peft_state = (resume_state or {}).get("peft_state") or {}
         maybe_apply_gps(
             model=model,
             optimizer=optimizer,
             train_loader=train_loader,
             loss_fn=self._loss_for_calibration,
             accelerator=self.accelerator,
+            masks=load_gps_masks(peft_state.get("gps")),
         )
         maybe_setup_adalora(
             model=model,
@@ -327,8 +342,8 @@ class Trainer:
             self.train_conf_mat = self.train_conf_mat.to(device)
 
         start_epoch = 0
-        if resume_from is not None:
-            start_epoch = self._load_training_state(Path(resume_from), model, optimizer, scheduler, train_loader)
+        if resume_state is not None:
+            start_epoch = self._load_training_state(Path(resume_from), resume_state, model, optimizer, scheduler, train_loader)
 
         # Optional sanity val (its results are discarded)
         if self.cfg.num_sanity_val_steps > 0 and start_epoch < self.cfg.epochs:
@@ -374,9 +389,13 @@ class Trainer:
             max_batches = self.cfg.train_steps_per_epoch * self.cfg.gradient_accumulation_steps
         if hasattr(loader, "set_epoch"):
             loader.set_epoch(epoch)
+        seeder = find_batch_seeder(loader)
+        if seeder is not None:
+            seeder.set_epoch(epoch)
+        _seed_sampler(loader, getattr(self, "_sampler_seed", None), epoch)
 
         pbar = self._make_progress(
-            loader,
+            _RngNeutralStart(loader) if getattr(loader, "num_workers", 0) > 0 else loader,
             f"Epoch {epoch + 1}/{self.cfg.epochs} [train]",
             rich_style="cyan",
             split="train",
@@ -871,7 +890,12 @@ class Trainer:
             return
         state = self._checkpoint_state(model, optimizer, epoch)
         state["rng_states"] = rng_states
+        state["sampler_seed"] = getattr(self, "_sampler_seed", None)
         state["metrics_history"] = self._metrics_history
+        state["peft_state"] = {
+            "gps": gps_state_dict(model, self.accelerator),
+            "adalora": adalora_state_dict(model, self.accelerator),
+        }
         if self.cfg.keep_epoch_checkpoints:
             self._write_checkpoint(state, f"epoch_{epoch:04d}.pt")
         self._write_checkpoint(state, "last.pt")
@@ -889,12 +913,8 @@ class Trainer:
             self._write_checkpoint(state, f"epoch_{epoch:04d}.pt")
         self._write_checkpoint(state, "best.pt" if is_best else "last.pt")
 
-    def _load_training_state(self, path: Path, model, optimizer, scheduler, train_loader) -> int:
-        """Restore a last.pt written by ``_save_last_checkpoint``; returns the epoch to continue with."""
-        state = torch.load(path, map_location="cpu", weights_only=False)
-        missing = [key for key in ("model", "optimizer", "epoch") if key not in state]
-        if missing:
-            raise ValueError(f"{path} cannot be resumed from: it has no {', '.join(missing)}.")
+    def _load_training_state(self, path: Path, state: dict, model, optimizer, scheduler, train_loader) -> int:
+        """Restore a last.pt (loaded into ``state``) written by ``_save_last_checkpoint``; returns the epoch to continue with."""
         self._unwrap(model).load_state_dict(state["model"])
         optimizer.load_state_dict(state["optimizer"])
         if scheduler is not None:
@@ -904,6 +924,9 @@ class Trainer:
         scaler = getattr(self.accelerator, "scaler", None)
         if scaler is not None and state.get("scaler") is not None:
             scaler.load_state_dict(state["scaler"])
+        load_adalora_state(model, self.accelerator, (state.get("peft_state") or {}).get("adalora"))
+        if state.get("sampler_seed") is not None:
+            self._sampler_seed = state["sampler_seed"]
 
         best = state.get("best_metric") or {}
         if best.get("key") == self._best_metric_key:
@@ -945,6 +968,67 @@ def _sampler_generator(loader) -> torch.Generator | None:
     return getattr(loader, "synchronized_generator", None)
 
 
+def _mix_seed(*words: int) -> int:
+    return int(np.random.SeedSequence([w & 0xFFFFFFFF for w in words] + [w >> 32 for w in words]).generate_state(
+        2, dtype=np.uint64)[0]) & 0x7FFFFFFFFFFFFFFF
+
+
+def _train_sampler(loader):
+    """The index sampler with a ``generator`` attribute (RandomSampler, WeightedRandomSampler, ...) behind *loader*."""
+    from torch.utils.data import BatchSampler, Sampler
+
+    seen = set()
+    stack = [getattr(loader, "batch_sampler", None), getattr(loader, "sampler", None)]
+    while stack:
+        obj = stack.pop(0)
+        if obj is None or id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        if isinstance(obj, Sampler) and not isinstance(obj, BatchSampler) and hasattr(obj, "generator"):
+            return obj
+        stack += [getattr(obj, "batch_sampler", None), getattr(obj, "sampler", None)]
+    return None
+
+
+def _seed_sampler(loader, sampler_seed: int | None, epoch: int) -> None:
+    """Shuffle epoch *epoch* from (sampler seed, epoch) with the sampler's own generator, not the global torch RNG."""
+    if sampler_seed is None:
+        return
+    sampler = _train_sampler(loader)
+    if sampler is None or hasattr(sampler, "set_epoch"):  # e.g. Accelerate's SeedableRandomSampler seeds per epoch
+        return
+    if sampler.generator is None:
+        sampler.generator = torch.Generator()
+    sampler.generator.manual_seed(_mix_seed(sampler_seed, epoch))
+
+
+class _RngNeutralStart:
+    """Iterate a multi-worker loader without letting the start of its iterator draw from the global torch RNG.
+
+    Starting the worker iterator draws a base seed from the global RNG, but with persistent workers only in the
+    first epoch of a process, so a resumed run would continue with shifted global random streams (dropout, mixup).
+    Samples are loaded by the workers, so the main process' random state is not otherwise touched here.
+    """
+
+    def __init__(self, loader):
+        self.loader = loader
+
+    def __len__(self):
+        return len(self.loader)
+
+    def __iter__(self):
+        state = torch.get_rng_state()
+        iterator = iter(self.loader)
+        try:
+            first = next(iterator)
+        except StopIteration:
+            return
+        finally:
+            torch.set_rng_state(state)
+        yield first
+        yield from iterator
+
+
 def _rng_state(loader=None) -> dict:
     state = {
         "python": random.getstate(),
@@ -955,6 +1039,9 @@ def _rng_state(loader=None) -> dict:
     generator = _sampler_generator(loader)
     if generator is not None:
         state["sampler"] = generator.get_state()
+    seeder = find_batch_seeder(loader)
+    if seeder is not None:
+        state["data_seed"] = seeder.data_seed
     return state
 
 
@@ -967,6 +1054,9 @@ def _set_rng_state(state: dict, loader=None) -> None:
     generator = _sampler_generator(loader)
     if generator is not None and state.get("sampler") is not None:
         generator.set_state(state["sampler"])
+    seeder = find_batch_seeder(loader)
+    if seeder is not None and state.get("data_seed") is not None:
+        seeder.set_data_seed(state["data_seed"])
 
 
 def _batch_size(y) -> int:

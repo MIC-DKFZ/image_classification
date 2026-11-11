@@ -18,7 +18,9 @@ Assumptions and shared kwargs:
   `spacing`, max/min of `patch_size` above it, as nnU-Net's
   do_dummy_2D_data_aug), rotations and scaling are restricted to the in-plane
   axes and low-resolution simulation leaves the low-resolution axis alone.
-  `rotation_axes` sets the axes rotated around explicitly.
+  `rotation_axes` sets the axes rotated around explicitly. For
+  `generic_3d_dataset`, `spacing` defaults to the dataset's spacing
+  (`glovita.datasets.generic_3d_dataset.dataset_spacing`).
 - `padding_mode_image` / `padding_value_image`: how regions outside the volume
   are filled ("zeros", "constant" with `padding_value_image`, "border",
   "reflection"). A nonzero `padding_value_image` implies "constant".

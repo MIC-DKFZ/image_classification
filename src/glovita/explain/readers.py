@@ -11,6 +11,10 @@ channel first):
     downsampled(case_id, max_size, channels=False)
                                           the image (or its first channel) with at most `max_size` voxels/pixels and
                                           the scale per axis (downsampled / full shape); slides use a pyramid level
+    level_downsamples(case_id)            downsample factor (level-0 pixels per level pixel) of every pyramid level
+    read_region(case_id, start, size, level=0, fill=0)
+                                          all channels (C, *size) of the box at level-0 `start` with `size` pixels of
+                                          pyramid `level` (parts outside the image are `fill`)
 
 Formats:
 
@@ -80,6 +84,28 @@ class _FileReader:
         axes = tuple(range(1, array.ndim)) if channels else tuple(range(array.ndim))
         return _subsample(array, max_size, axes)
 
+    def level_downsamples(self, case_id: str) -> list[float]:
+        return [1.0]
+
+    def read_region(self, case_id: str, start, size, level: int = 0, fill: float = 0) -> np.ndarray:
+        if level != 0:
+            raise ValueError(f"{type(self).__name__} has no pyramid levels (level {level} requested)")
+        array = self._array(case_id)
+        shape = array.shape[1:]
+        src = tuple(slice(min(max(int(a), 0), n), min(max(int(a) + int(b), 0), n)) for a, b, n in zip(start, size, shape))
+        region = np.asarray(array[(slice(None), *src)])
+        return _pad_region(region, start, size, src, fill)
+
+
+def _pad_region(region: np.ndarray, start, size, src: tuple, fill: float) -> np.ndarray:
+    """Place `region` (C, *read) read at the clipped slices `src` into a (C, *size) array filled with `fill`."""
+    if tuple(region.shape[1:]) == tuple(int(b) for b in size):
+        return region
+    out = np.full((region.shape[0], *[int(b) for b in size]), fill, dtype=region.dtype)
+    dst = tuple(slice(sl.start - int(a), sl.start - int(a) + n) for sl, a, n in zip(src, start, region.shape[1:]))
+    out[(slice(None), *dst)] = region
+    return out
+
 
 class Blosc2Reader(_FileReader):
     """Channel-first .b2nd arrays (C, *spatial) as written by the generic 3D dataset pipeline."""
@@ -130,6 +156,14 @@ class SlideReader(_FileReader):
     suffixes = (".svs", ".ndpi", ".scn", ".bif", ".mrxs", ".vms", ".vmu", ".svslide", ".tif", ".tiff")
 
     def _slide(self, case_id: str):
+        cached = getattr(self, "_slide_cache", None)
+        if cached is not None and cached[0] == case_id:
+            return cached[1]
+        slide = self._open_slide(case_id)
+        self._slide_cache = (case_id, slide)  # one case at a time (tile reads open it once)
+        return slide
+
+    def _open_slide(self, case_id: str):
         path = str(self.path(case_id))
         for module in ("openslide", "tiffslide"):
             try:
@@ -188,6 +222,34 @@ class SlideReader(_FileReader):
 
     def read(self, case_id: str, region: tuple | None = None) -> np.ndarray:
         return self.read_channels(case_id, region)[0]
+
+    def level_downsamples(self, case_id: str) -> list[float]:
+        slide = self._slide(case_id)
+        if slide is not None:
+            return [float(d) for d in slide.level_downsamples]
+        full = self._spatial(tuple(self._tiff_levels(case_id)[0].shape))
+        return [full[0] / self._spatial(tuple(level.shape))[0] for level in self._tiff_levels(case_id)]
+
+    def read_region(self, case_id: str, start, size, level: int = 0, fill: float = 0) -> np.ndarray:
+        """(C, h, w) of pyramid `level` at level-0 `start` (row, column); with tifffile the level is read whole once per case."""
+        slide = self._slide(case_id)
+        size = tuple(int(b) for b in size)
+        if slide is not None:
+            image = np.asarray(slide.read_region((int(start[1]), int(start[0])), int(level), (size[1], size[0])))
+            if image.ndim == 3 and image.shape[-1] == 4:  # outside the slide: transparent
+                outside = image[..., 3] == 0
+                image = image[..., :3].copy()
+                image[outside] = fill
+            return self._channel_first(image) if image.ndim == 3 else image[None]
+        key = (case_id, int(level))
+        if getattr(self, "_level_cache", (None, None))[0] != key:
+            levels = self._tiff_levels(case_id)
+            self._level_cache = (key, self._channel_first(np.asarray(levels[int(level)].asarray())))
+        array = self._level_cache[1]
+        factor = self.level_downsamples(case_id)[int(level)]
+        origin = [int(round(int(a) / factor)) for a in start]
+        src = tuple(slice(min(max(a, 0), n), min(max(a + b, 0), n)) for a, b, n in zip(origin, size, array.shape[1:]))
+        return _pad_region(array[(slice(None), *src)], origin, size, src, fill)
 
     def downsampled(self, case_id: str, max_size: int, channels: bool = False) -> tuple[np.ndarray, tuple[float, ...]]:
         full = self.shape(case_id)
