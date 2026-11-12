@@ -113,9 +113,10 @@ class Blosc2Reader(_FileReader):
     suffixes = (".b2nd",)
 
     def _array(self, case_id: str):
-        import blosc2
+        from glovita.datasets.blosc2io import Blosc2IO
 
-        return blosc2.open(str(self.path(case_id)), mode="r")
+        # memory-mapped with read-ahead; a single reader, so a few decompression threads pay off
+        return Blosc2IO.open(self.path(case_id), num_threads=4)
 
 
 class ImageReader(_FileReader):

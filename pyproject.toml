@@ -35,7 +35,7 @@ dependencies = [
   "tifffile>=2023.1.23",
   "matplotlib>=3.6.2",
   "umap-learn>=0.5.6",
-  "blosc2>=2.7.0",
+  "blosc2>=4.15.0",
   "scikit-learn>=1.0.0",
   "rich>=12.6.0",
   "dynamic-network-architectures @ git+https://github.com/MIC-DKFZ/dynamic-network-architectures.git",

@@ -359,6 +359,52 @@ def test_generic_3d_returns_float_and_adds_channel_axis(tmp_path: Path):
         ds[2]
 
 
+def test_blosc2_params_match_nnunet_layout():
+    # nnU-Net's sizing: blocks <= 128 KiB, chunks <= 6 MiB and <= 1.5 patches per axis, channel axis 1
+    assert Blosc2IO.comp_blosc2_params((1, 192, 192, 192), (192, 192, 192)) == ((1, 32, 32, 32), (1, 128, 128, 96))
+    # channel-less 3D and 2D images keep their rank
+    assert Blosc2IO.comp_blosc2_params((192, 192, 192), (192, 192, 192)) == ((32, 32, 32), (128, 128, 96))
+    assert Blosc2IO.comp_blosc2_params((512, 512), (256, 256), bytes_per_pixel=1) == ((256, 256), (384, 384))
+    blocks, chunks = Blosc2IO.comp_blosc2_params((3, 40, 300, 500), (32, 128, 128), bytes_per_pixel=2)
+    assert blocks[0] == chunks[0] == 1
+    assert np.prod(blocks) * 2 <= 128 * 1024 and np.prod(chunks) * 2 <= 6 * 1024**2
+    assert all(b <= c <= s for b, c, s in zip(blocks, chunks, (3, 40, 300, 500)))
+
+
+def test_blosc2_save_load_round_trip(tmp_path: Path):
+    import blosc2
+
+    data = np.random.default_rng(0).normal(size=(2, 9, 10, 11)).astype(np.float32)
+    path = tmp_path / "a.b2nd"
+    Blosc2IO.save(data, str(path), metadata={"spacing": [1.0, 2.0, 3.0]})
+    array, meta = Blosc2IO.load(str(path))
+    assert np.array_equal(array[...], data) and meta == {"spacing": [1.0, 2.0, 3.0]}
+    assert array.schunk.cparams.codec == blosc2.Codec.LZ4HC
+    # non-read modes open without a memory map
+    assert Blosc2IO.open(path, mode="a").shape == data.shape
+    with pytest.raises(RuntimeError, match=".b2nd"):
+        Blosc2IO.save(data, str(tmp_path / "a.npy"))
+
+
+def test_blosc2_prefetch_once_per_process_and_env_wins(monkeypatch):
+    import blosc2
+
+    from glovita.datasets import blosc2io
+
+    calls = []
+    monkeypatch.setattr(blosc2, "set_prefetch", lambda n: calls.append(n), raising=False)
+    monkeypatch.setattr(blosc2io, "_prefetch_pid", None)
+    monkeypatch.delenv("BLOSC_PREFETCH", raising=False)
+    blosc2io.enable_prefetch()
+    blosc2io.enable_prefetch()
+    assert calls == [blosc2io.PREFETCH_THREADS]
+    # a forked worker (other pid) turns it on again; BLOSC_PREFETCH, if set, is left to blosc2
+    monkeypatch.setattr(blosc2io, "_prefetch_pid", -1)
+    monkeypatch.setenv("BLOSC_PREFETCH", "0")
+    blosc2io.enable_prefetch()
+    assert calls == [blosc2io.PREFETCH_THREADS]
+
+
 # ---------------------------------------------------------------------------
 # 8./9. generic image labels and folder discovery
 # ---------------------------------------------------------------------------
